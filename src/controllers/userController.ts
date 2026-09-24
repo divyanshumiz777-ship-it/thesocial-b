@@ -195,8 +195,7 @@ import {
   buildProfileView,
 } from "../lib/profilePrivacy.ts";
 import {
-  createNotification,
-  sendNotificationViaSocket,
+  notifyInBackground,
 } from "./notificationController.ts";
 import { invalidateAfterUserUpdate, invalidateAfterServerUpdate } from "../lib/cacheInvalidation.ts";
 import AuditLog from "../models/AuditLog.ts";
@@ -219,10 +218,19 @@ function computeCreatorLevel(followerCount: number): string {
  * regardless of privacy restriction (follower/following/post counts are
  * shown even on locked profiles, matching the convention every mainstream
  * social platform uses; the underlying content itself stays gated). */
-async function getCreatorStats(targetId: string, viewerId: string | null) {
-  const targetObjId = new mongoose.Types.ObjectId(targetId);
+type StatsMembership = {
+  servers?: { toString(): string }[];
+  friends?: { toString(): string }[];
+};
 
-  const [followerCount, followingCount, reelAgg, target] = await Promise.all([
+/**
+ * The count queries behind a profile's stats. Split from buildCreatorStats so
+ * getUser can run them in the same round trip as its own target/viewer reads,
+ * instead of after them (they only need the target's id).
+ */
+function fetchCreatorCounts(targetId: string) {
+  const targetObjId = new mongoose.Types.ObjectId(targetId);
+  return Promise.all([
     Follow.countDocuments({ followee: targetId, status: "accepted" }),
     Follow.countDocuments({ follower: targetId, status: "accepted" }),
     Reel.aggregate([
@@ -236,31 +244,39 @@ async function getCreatorStats(targetId: string, viewerId: string | null) {
         },
       },
     ]),
-    User.findById(targetId).select("servers friends"),
   ]);
+}
 
+/**
+ * Pure: derives the stats payload from fetchCreatorCounts' result plus the
+ * already-loaded target and (optional, never the target themself) viewer docs
+ * — both only need `servers` and `friends`. Previously this re-fetched the
+ * target and the viewer that getUser had already loaded.
+ */
+function buildCreatorStats(
+  [followerCount, followingCount, reelAgg]: Awaited<ReturnType<typeof fetchCreatorCounts>>,
+  target: StatsMembership | null,
+  viewer: StatsMembership | null
+) {
   const reelCount = reelAgg[0]?.count ?? 0;
   const isCreator = reelCount > 0;
 
   let mutualFriendsCount = 0;
   let mutualCommunitiesCount = 0;
-  if (viewerId && viewerId !== targetId && target) {
-    const viewer = await User.findById(viewerId).select("servers friends");
-    if (viewer) {
-      const targetFriendSet = new Set(
-        (target.friends ?? []).map((f) => f.toString())
-      );
-      mutualFriendsCount = (viewer.friends ?? []).filter((f) =>
-        targetFriendSet.has(f.toString())
-      ).length;
+  if (target && viewer) {
+    const targetFriendSet = new Set(
+      (target.friends ?? []).map((f) => f.toString())
+    );
+    mutualFriendsCount = (viewer.friends ?? []).filter((f) =>
+      targetFriendSet.has(f.toString())
+    ).length;
 
-      const targetServerSet = new Set(
-        (target.servers ?? []).map((s) => s.toString())
-      );
-      mutualCommunitiesCount = (viewer.servers ?? []).filter((s) =>
-        targetServerSet.has(s.toString())
-      ).length;
-    }
+    const targetServerSet = new Set(
+      (target.servers ?? []).map((s) => s.toString())
+    );
+    mutualCommunitiesCount = (viewer.servers ?? []).filter((s) =>
+      targetServerSet.has(s.toString())
+    ).length;
   }
 
   return {
@@ -345,13 +361,9 @@ export const getUser = async (c: Context) => {
   }
 
   try {
-    const user = await User.findById(id);
-    if (!user) {
-      return c.json({ message: "No user found" }, 404);
-    }
-
     // This route is public, so resolve the viewer from the bearer token when
-    // present — needed to honour "friends"/"private" visibility.
+    // present — needed to honour "friends"/"private" visibility. Resolved
+    // first (it's pure CPU) so every read below can go out in one round trip.
     let viewerId: string | null = null;
     const authHeader = c.req.header("Authorization");
     if (authHeader?.startsWith("Bearer ")) {
@@ -366,21 +378,29 @@ export const getUser = async (c: Context) => {
         viewerId = null; // anonymous viewer
       }
     }
+    const hasOtherViewer = !!viewerId && viewerId !== id;
 
-    let isFriend = false;
-    let isFollower = false;
-    if (viewerId && viewerId !== id) {
-      const viewer = await User.findById(viewerId).select("friends");
-      isFriend = !!viewer?.friends?.some((f) => f.toString() === id);
-      isFollower = !!(await Follow.exists({
-        follower: viewerId,
-        followee: id,
-        status: "accepted",
-      }));
+    // All independent reads — previously 5 sequential round trips, fetching
+    // the target and the viewer twice each.
+    const [user, viewer, followEdge, counts] = await Promise.all([
+      User.findById(id),
+      hasOtherViewer
+        ? User.findById(viewerId).select("friends servers")
+        : Promise.resolve(null),
+      hasOtherViewer
+        ? Follow.exists({ follower: viewerId, followee: id, status: "accepted" })
+        : Promise.resolve(null),
+      fetchCreatorCounts(id),
+    ]);
+    if (!user) {
+      return c.json({ message: "No user found" }, 404);
     }
 
+    const isFriend = !!viewer?.friends?.some((f) => f.toString() === id);
+    const isFollower = !!followEdge;
+
     const visibility = getProfileVisibility(user);
-    const stats = await getCreatorStats(id, viewerId);
+    const stats = buildCreatorStats(counts, user, viewer);
 
     if (canViewFullProfile(user, { viewerId, isFriend, isFollower })) {
       // Curated view only — never return the raw Mongoose doc, which would
@@ -408,7 +428,8 @@ export const listFriends = async (c: Context) => {
     return c.json({ error: "Invalid user ID format" }, 400);
   }
   try {
-    const me = await User.findById(id).populate({
+    // Only the friends array is read — not the viewer's whole document.
+    const me = await User.findById(id).select("friends").populate({
       path: "friends",
       select: "name email profilePic lastSeen",
     });
@@ -447,7 +468,9 @@ export const addFriend = async (c: Context) => {
     ]);
     if (!me || !friend) return c.json({ error: "User not found" }, 404);
 
-    const notification = await createNotification({
+    const io = c.get("io" as any) as Server | undefined;
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: friendId,
       sender: id,
       type: "friend_accepted",
@@ -459,11 +482,6 @@ export const addFriend = async (c: Context) => {
       },
       actionUrl: `/community/me/friends`,
     });
-
-    const io = c.get("io" as any) as Server | undefined;
-    if (io && notification) {
-      sendNotificationViaSocket(io, friendId, notification);
-    }
 
     return c.json({ message: "Friend added" }, 200);
   } catch (error) {
@@ -649,7 +667,8 @@ export const joinServer = async (c: Context) => {
     return c.json({ error: "Invalid user ID or server ID format" }, 400);
   }
 
-  const serverExists = await DiscordServer.findById(serverId);
+  // Existence only — not the whole doc with its members/joinRequests arrays.
+  const serverExists = await DiscordServer.exists({ _id: serverId });
 
   if (!serverExists) {
     return c.json({ error: "Server not found" }, 404);
@@ -660,19 +679,28 @@ export const joinServer = async (c: Context) => {
     if (!io) {
       return c.json({ error: "Socket.IO instance not available" }, 500);
     }
-    const updatedUser = await User.findByIdAndUpdate(
-      id,
-      { $addToSet: { servers: serverId } },
-      { new: true }
-    );
-    const updatedServer = await DiscordServer.findByIdAndUpdate(serverId, {
-      $addToSet: { members: { user: id, roles: ["member"] } },
-    });
-    await ServerMember.findOneAndUpdate(
-      { server: serverId, user: id },
-      { $set: { roles: ["member"] } },
-      { upsert: true }
-    );
+    // The three membership writes are independent (all three always ran,
+    // even when the user update found nothing), so they go out together.
+    const [updatedUser, updatedServer] = await Promise.all([
+      User.findByIdAndUpdate(
+        id,
+        { $addToSet: { servers: serverId } },
+        { new: true }
+      ),
+      DiscordServer.findByIdAndUpdate(serverId, {
+        $addToSet: { members: { user: id, roles: ["member"] } },
+      }),
+      ServerMember.findOneAndUpdate(
+        { server: serverId, user: id },
+        { $set: { roles: ["member"] } },
+        { upsert: true }
+      ),
+    ]);
+    // The roster get-server serves just changed. This join never evicted it,
+    // so the joiner's own pre-join cached copy (they had the server open to
+    // click Join) could keep showing them as a non-member for up to the
+    // cache TTL — the recurring stale-get-server bug class.
+    await invalidateAfterServerUpdate(serverId);
     if (!updatedUser) {
       return c.json({ error: "User not found" }, 404);
     }
@@ -699,7 +727,10 @@ export const leaveServer = async (c: Context) => {
     return c.json({ error: "Invalid user ID or server ID format" }, 400);
   }
 
-  const serverExists = await DiscordServer.findById(serverId);
+  // Only `owner` is read — not the whole doc with its members/joinRequests.
+  const serverExists = await DiscordServer.findById(serverId)
+    .select("owner")
+    .lean<{ owner: mongoose.Types.ObjectId }>();
 
   if (!serverExists) {
     return c.json({ error: "Server not found" }, 404);
@@ -727,18 +758,24 @@ export const leaveServer = async (c: Context) => {
       { new: true }
     );
     if (!updatedUser) return c.json({ error: "User not found" }, 404);
-    await DiscordServer.findByIdAndUpdate(serverId, {
-      $pull: { members: { user: id } },
-    });
-    await ServerMember.deleteOne({ server: serverId, user: id });
-    await invalidateAfterServerUpdate(serverId);
-    await AuditLog.create({
-      server: serverId,
-      action: "leave_server",
-      performedBy: id,
-      targetUser: id,
-      details: `User ${id} left the server`,
-    });
+    await Promise.all([
+      DiscordServer.updateOne(
+        { _id: serverId },
+        { $pull: { members: { user: id } } }
+      ),
+      ServerMember.deleteOne({ server: serverId, user: id }),
+    ]);
+    // Both still finish before the userLeft emit and the response.
+    await Promise.all([
+      invalidateAfterServerUpdate(serverId),
+      AuditLog.create({
+        server: serverId,
+        action: "leave_server",
+        performedBy: id,
+        targetUser: id,
+        details: `User ${id} left the server`,
+      }),
+    ]);
     io.to(serverId).emit("userLeft", { userId: id, serverId: serverId });
     return c.json(
       { message: "Left server successfully", user: updatedUser },
@@ -762,18 +799,21 @@ export const userServers = async (c: Context) => {
       $or: [{ owner: id }, { members: { $elemMatch: { user: id } } }],
     };
 
-    const totalServers = await DiscordServer.countDocuments(query);
-
-    const servers = await DiscordServer.find(query)
-      .populate("owner", "name email profilePic")
-      .populate({
-        path: "members.user",
-        select: "name email profilePic lastSeen",
-      })
-      .sort({ updatedAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .lean();
+    // Independent reads — the count used to run to completion before the
+    // page query started.
+    const [totalServers, servers] = await Promise.all([
+      DiscordServer.countDocuments(query),
+      DiscordServer.find(query)
+        .populate("owner", "name email profilePic")
+        .populate({
+          path: "members.user",
+          select: "name email profilePic lastSeen",
+        })
+        .sort({ updatedAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
 
     if (servers.length === 0 && totalServers === 0) {
       return c.json({
@@ -846,112 +886,192 @@ export const getUserConversations = async (c: Context) => {
       await import("../models/ConversationReadStatus.ts")
     ).default;
 
-    const conversations = await Conversation.find({
-      participants: { $in: [id] },
-      $or: [{ hiddenFor: { $exists: false } }, { hiddenFor: { $nin: [id] } }],
-      $and: [
-        {
-          $or: [
-            { deletedFor: { $exists: false } },
-            { deletedFor: { $nin: [id] } },
-          ],
-        },
-      ],
-    })
-      .populate({
-        path: "participants",
-        select: "name email profilePic lastSeen settings",
-        match: { _id: { $ne: id } },
+    // This is the DM sidebar, loaded on every app start and never cached, so
+    // it is built in two round trips of independent queries rather than the
+    // old dependent chain (find → populate → read statuses → per
+    // conversation: findOne → sender populate → count), which cost ~6.
+    //
+    // Round trip 1: the conversation list and this user's read state don't
+    // depend on each other. Read statuses are keyed on the user alone
+    // (served by the {user, conversation} index prefix) instead of waiting
+    // for the conversation ids; rows for hidden/deleted conversations are
+    // simply never looked up. Read statuses stay hydrated on purpose: the
+    // lastReadAt default (Date.now) must keep applying to legacy rows that
+    // lack it, exactly as before.
+    const [conversations, readStatuses] = await Promise.all([
+      Conversation.find({
+        participants: { $in: [id] },
+        $or: [{ hiddenFor: { $exists: false } }, { hiddenFor: { $nin: [id] } }],
+        $and: [
+          {
+            $or: [
+              { deletedFor: { $exists: false } },
+              { deletedFor: { $nin: [id] } },
+            ],
+          },
+        ],
       })
-      .sort({ updatedAt: -1 });
-
-    // One query for this user's read state across all visible conversations,
-    // instead of one query per conversation.
-    const readStatuses = await ConversationReadStatus.find({
-      user: id,
-      conversation: { $in: conversations.map((conv) => conv._id) },
-    }).select("conversation lastReadAt");
+        // Only what the response needs — notably NOT `messages`, which grows
+        // by one id with every DM ever sent in the conversation.
+        .select("participants deletedAt createdAt updatedAt")
+        .sort({ updatedAt: -1 })
+        .lean<
+          {
+            _id: mongoose.Types.ObjectId;
+            participants: mongoose.Types.ObjectId[];
+            // lean(): the deletedAt Map arrives as a plain object.
+            deletedAt?: Record<string, Date>;
+            createdAt: Date;
+            updatedAt: Date;
+          }[]
+        >(),
+      ConversationReadStatus.find({ user: id }).select("conversation lastReadAt"),
+    ]);
 
     const lastReadByConv = new Map<string, Date>(
       readStatuses.map((rs) => [rs.conversation.toString(), rs.lastReadAt])
     );
+    const viewerObjectId = new mongoose.Types.ObjectId(id);
 
-    const formattedConversations = await Promise.all(
-      conversations.map(async (conv) => {
-        const convId = conv._id;
-        // Per-user "delete conversation" hides everything before this cutoff.
-        const deletedAt = conv.deletedAt?.get(id.toString());
-        const lastReadAt = lastReadByConv.get(convId.toString());
+    const plans = conversations.map((conv) => {
+      // Per-user "delete conversation" hides everything before this cutoff.
+      const deletedAt = conv.deletedAt?.[id.toString()];
+      const lastReadAt = lastReadByConv.get(conv._id.toString());
+      // Unread = messages from the other participant after the later of
+      // {last read, delete cutoff}.
+      const cutoffs = [lastReadAt, deletedAt].filter(Boolean) as Date[];
+      const unreadCutoff = cutoffs.length
+        ? new Date(Math.max(...cutoffs.map((d) => d.getTime())))
+        : null;
+      return { conv, deletedAt, unreadCutoff };
+    });
 
-        // Latest message visible to this user (skips messages they deleted
-        // for themselves, and anything before their delete cutoff).
-        const lastMsgQuery: Record<string, unknown> = {
-          conversationId: convId,
-          deletedFor: { $ne: id },
-        };
-        if (deletedAt) lastMsgQuery.createdAt = { $gt: deletedAt };
+    // Every participant, INCLUDING the viewer: the viewer's own name is what
+    // a last message they sent resolves to. Fetched as full (hydrated)
+    // documents with the same defaults the old populate applied.
+    const participantIds = [
+      ...new Set(conversations.flatMap((conv) => conv.participants.map(String))),
+    ];
 
-        const lastMsgDoc = await Message.findOne(lastMsgQuery)
-          .sort({ createdAt: -1 })
-          .select("content sender createdAt edited attachmentsV2")
-          .populate({ path: "sender", select: "name" })
-          .lean<{
-            _id: mongoose.Types.ObjectId;
-            content: string;
-            sender:
-              | { _id: mongoose.Types.ObjectId; name: string }
-              | mongoose.Types.ObjectId;
-            createdAt: Date;
-            edited?: boolean;
-            attachmentsV2?: unknown[];
-          }>();
+    // Round trip 2: participants, each conversation's latest visible message,
+    // and every unread count — all computable from round trip 1's results.
+    const [participantDocs, lastMsgDocs, unreadRows] = await Promise.all([
+      participantIds.length
+        ? User.find({ _id: { $in: participantIds } }).select(
+            "name email profilePic lastSeen settings.privacy.profileVisibility"
+          )
+        : Promise.resolve([]),
+      Promise.all(
+        plans.map(({ conv, deletedAt }) => {
+          // Latest message visible to this user (skips messages they deleted
+          // for themselves, and anything before their delete cutoff).
+          const lastMsgQuery: Record<string, unknown> = {
+            conversationId: conv._id,
+            deletedFor: { $ne: id },
+          };
+          if (deletedAt) lastMsgQuery.createdAt = { $gt: deletedAt };
+          return Message.findOne(lastMsgQuery)
+            .sort({ createdAt: -1 })
+            .select("content sender createdAt edited attachmentsV2")
+            .lean<{
+              _id: mongoose.Types.ObjectId;
+              content: string;
+              sender?: mongoose.Types.ObjectId | null;
+              createdAt: Date;
+              edited?: boolean;
+              attachmentsV2?: unknown[];
+            }>();
+        })
+      ),
+      // One aggregate instead of one countDocuments per conversation (which
+      // queued behind the 50-connection pool for users with many DMs). The
+      // $or is rooted with conversationId equality in every branch, so each
+      // branch is planned on its own against {conversationId, createdAt} —
+      // the same index work the per-conversation counts did. aggregate()
+      // does no casting, hence the explicit ObjectId for the viewer.
+      plans.length
+        ? Message.aggregate<{ _id: mongoose.Types.ObjectId; n: number }>([
+            {
+              $match: {
+                $or: plans.map(({ conv, unreadCutoff }) => ({
+                  conversationId: conv._id,
+                  sender: { $ne: viewerObjectId },
+                  // Excluding messages deleted for everyone or for this user.
+                  deletedForEveryone: { $ne: true },
+                  deletedFor: { $ne: viewerObjectId },
+                  ...(unreadCutoff ? { createdAt: { $gt: unreadCutoff } } : {}),
+                })),
+              },
+            },
+            { $group: { _id: "$conversationId", n: { $sum: 1 } } },
+          ])
+        : Promise.resolve([]),
+    ]);
 
-        const lastMessage = lastMsgDoc
-          ? {
-              _id: lastMsgDoc._id,
-              content: lastMsgDoc.content,
-              sender: lastMsgDoc.sender,
-              createdAt: lastMsgDoc.createdAt,
-              edited: lastMsgDoc.edited || false,
-              attachmentsV2: lastMsgDoc.attachmentsV2 || [],
-            }
-          : null;
-
-        // Unread = messages from the other participant after the later of
-        // {last read, delete cutoff}, excluding messages deleted for everyone
-        // or for this user.
-        const cutoffs = [lastReadAt, deletedAt].filter(Boolean) as Date[];
-        const unreadCutoff = cutoffs.length
-          ? new Date(Math.max(...cutoffs.map((d) => d.getTime())))
-          : null;
-
-        const unreadQuery: Record<string, unknown> = {
-          conversationId: convId,
-          sender: { $ne: id },
-          deletedForEveryone: { $ne: true },
-          deletedFor: { $ne: id },
-        };
-        if (unreadCutoff) unreadQuery.createdAt = { $gt: unreadCutoff };
-
-        const unreadCount = await Message.countDocuments(unreadQuery);
-
-        // Redact profilePic for participants who set visibility to "private".
-        // "friends" accounts are fine — DM contacts are effectively friends.
-        const redactedParticipants = (conv.participants as any[]).map(
-          redactParticipant
-        );
-
-        return {
-          _id: conv._id,
-          participants: redactedParticipants,
-          lastMessage,
-          unreadCount,
-          createdAt: conv.createdAt,
-          updatedAt: conv.updatedAt,
-          lastActivityAt: lastMessage?.createdAt ?? conv.updatedAt,
-        };
-      })
+    const userById = new Map<string, any>(
+      participantDocs.map((u: any) => [u._id.toString(), u])
     );
+    // A last message's sender is a participant in practice; resolve any that
+    // somehow isn't with one extra lookup rather than silently dropping it.
+    const queriedIds = new Set(participantIds);
+    const strayIds = [
+      ...new Set(
+        lastMsgDocs
+          .map((m) => (m?.sender ? m.sender.toString() : null))
+          .filter((s): s is string => !!s && !queriedIds.has(s))
+      ),
+    ];
+    if (strayIds.length) {
+      const strays = await User.find({ _id: { $in: strayIds } }).select("name");
+      for (const u of strays) userById.set(u._id.toString(), u);
+    }
+    // Same shape the old `.populate({ path: "sender", select: "name" })`
+    // produced: { _id, name }, or null when the user no longer exists.
+    const senderOf = (sender: mongoose.Types.ObjectId | null | undefined) => {
+      if (sender == null) return sender;
+      const u = userById.get(sender.toString());
+      return u ? { _id: u._id, name: u.name } : null;
+    };
+
+    const unreadByConv = new Map<string, number>(
+      unreadRows.map((r) => [r._id.toString(), r.n])
+    );
+
+    const formattedConversations = plans.map(({ conv }, i) => {
+      const lastMsgDoc = lastMsgDocs[i];
+      const lastMessage = lastMsgDoc
+        ? {
+            _id: lastMsgDoc._id,
+            content: lastMsgDoc.content,
+            sender: senderOf(lastMsgDoc.sender),
+            createdAt: lastMsgDoc.createdAt,
+            edited: lastMsgDoc.edited || false,
+            attachmentsV2: lastMsgDoc.attachmentsV2 || [],
+          }
+        : null;
+
+      // The other participants, in stored order, skipping any whose account
+      // no longer exists — what the old populate's `match: {_id: {$ne: id}}`
+      // produced. Redacts profilePic for participants who set visibility to
+      // "private"; "friends" accounts are fine — DM contacts are effectively
+      // friends.
+      const redactedParticipants = conv.participants
+        .map(String)
+        .filter((pid) => pid !== id.toString())
+        .map((pid) => userById.get(pid))
+        .filter(Boolean)
+        .map(redactParticipant);
+
+      return {
+        _id: conv._id,
+        participants: redactedParticipants,
+        lastMessage,
+        unreadCount: unreadByConv.get(conv._id.toString()) ?? 0,
+        createdAt: conv.createdAt,
+        updatedAt: conv.updatedAt,
+        lastActivityAt: lastMessage?.createdAt ?? conv.updatedAt,
+      };
+    });
 
     // Authoritative ordering: most recent activity first.
     formattedConversations.sort(

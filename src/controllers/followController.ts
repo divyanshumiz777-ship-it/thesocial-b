@@ -53,24 +53,29 @@ export const followUser = async (c: Context) => {
 
     // The JWT payload only carries {id, email} — fetch the real profile for
     // the name/avatar that go into the notification and socket payload.
-    const [follower, followee] = await Promise.all([
+    //
+    // The block check and the existing-edge lookup are independent of these
+    // reads (and of each other), so all four go out together; the checks
+    // below still run in their original order.
+    const [follower, followee, blocked, existing] = await Promise.all([
       User.findById(followerId).select("name profilePic"),
       User.findById(followeeId).select(
         "name username profilePic settings.privacy blockedUsers"
       ),
+      areBlocked(followerId, followeeId),
+      Follow.findOne({
+        follower: followerId,
+        followee: followeeId,
+      }),
     ]);
     if (!followee) {
       return c.json({ error: "User not found" }, 404);
     }
 
-    if (await areBlocked(followerId, followeeId)) {
+    if (blocked) {
       return c.json({ error: "Unable to follow this user" }, 403);
     }
 
-    const existing = await Follow.findOne({
-      follower: followerId,
-      followee: followeeId,
-    });
     if (existing) {
       return c.json(
         {
@@ -95,18 +100,27 @@ export const followUser = async (c: Context) => {
     });
 
     const followerName = follower?.name ?? "Someone";
-    const notification = await createNotification({
-      recipient: followeeId,
-      sender: followerId,
-      type: "follow",
-      title: status === "pending" ? "New follow request" : "New follower",
-      message:
-        status === "pending"
-          ? `${followerName} wants to follow you`
-          : `${followerName} started following you`,
-      metadata: { followId: follow._id, status },
-      actionUrl: `/profile/${followerId}`,
-    });
+    // All three need only the new edge, so they run concurrently. The
+    // notification is part of the response, so it's still awaited. Cache
+    // invalidation now also finishes BEFORE the emits below (it used to run
+    // after them), so a client that refetches on creator:* can't read the
+    // pre-follow cached status.
+    const [notification, followerCount] = await Promise.all([
+      createNotification({
+        recipient: followeeId,
+        sender: followerId,
+        type: "follow",
+        title: status === "pending" ? "New follow request" : "New follower",
+        message:
+          status === "pending"
+            ? `${followerName} wants to follow you`
+            : `${followerName} started following you`,
+        metadata: { followId: follow._id, status },
+        actionUrl: `/profile/${followerId}`,
+      }),
+      status === "accepted" ? getFollowerCount(followeeId) : Promise.resolve(0),
+      invalidateAfterFollowChange(followerId, followeeId),
+    ]);
 
     const io = safeIo();
     if (notification) sendNotificationViaSocket(io, followeeId, notification);
@@ -119,7 +133,7 @@ export const followUser = async (c: Context) => {
       });
       io?.to(followeeId).emit("creator:followerCountUpdated", {
         creatorId: followeeId,
-        followerCount: await getFollowerCount(followeeId),
+        followerCount,
       });
       // Mirror of the above for anyone watching the FOLLOWER's following-list
       // (opposite direction — creator:follow only reaches followee-room viewers).
@@ -133,8 +147,6 @@ export const followUser = async (c: Context) => {
         },
       });
     }
-
-    await invalidateAfterFollowChange(followerId, followeeId);
 
     return c.json(
       { message: "Follow recorded", status, follow, notification },
@@ -167,20 +179,27 @@ export const unfollowUser = async (c: Context) => {
       return c.json({ error: "You are not following this user" }, 404);
     }
 
+    // Concurrent, and both finished before the emits below (the invalidation
+    // used to run after them — see followUser).
+    const [followerCount] = await Promise.all([
+      deleted.status === "accepted"
+        ? getFollowerCount(followeeId)
+        : Promise.resolve(0),
+      invalidateAfterFollowChange(me.id, followeeId),
+    ]);
+
     if (deleted.status === "accepted") {
       const io = safeIo();
       io?.to(followeeId).emit("creator:unfollow", { followerId: me.id });
       io?.to(followeeId).emit("creator:followerCountUpdated", {
         creatorId: followeeId,
-        followerCount: await getFollowerCount(followeeId),
+        followerCount,
       });
       io?.to(`following-list:${me.id}`).emit("creator:followingRemoved", {
         followerId: me.id,
         removedUserId: followeeId,
       });
     }
-
-    await invalidateAfterFollowChange(me.id, followeeId);
 
     return c.json({
       message:
@@ -203,32 +222,37 @@ export const acceptFollowRequest = async (c: Context) => {
       return c.json({ error: "Invalid user ID" }, 400);
     }
 
-    const follow = await Follow.findOne({
-      follower: requesterId,
-      followee: me.id,
-      status: "pending",
-    });
+    // One guarded update instead of findOne + save, and the two profile
+    // reads (independent of it) alongside. Only a still-pending request
+    // matches, exactly as before.
+    const [follow, me_, requester] = await Promise.all([
+      Follow.findOneAndUpdate(
+        { follower: requesterId, followee: me.id, status: "pending" },
+        { $set: { status: "accepted" } },
+        { new: true }
+      ),
+      User.findById(me.id).select("name username profilePic"),
+      User.findById(requesterId).select("name profilePic"),
+    ]);
     if (!follow) {
       return c.json({ error: "No pending request from this user" }, 404);
     }
 
-    follow.status = "accepted";
-    await follow.save();
-
-    const [me_, requester] = await Promise.all([
-      User.findById(me.id).select("name username profilePic"),
-      User.findById(requesterId).select("name profilePic"),
+    // Concurrent, and all finished before the emits below (the invalidation
+    // used to run after them — see followUser).
+    const [notification, followerCount] = await Promise.all([
+      createNotification({
+        recipient: requesterId,
+        sender: me.id,
+        type: "follow",
+        title: "Follow request accepted",
+        message: `${me_?.name ?? "Someone"} accepted your follow request`,
+        metadata: { followId: follow._id, status: "accepted" },
+        actionUrl: `/profile/${me.id}`,
+      }),
+      getFollowerCount(me.id),
+      invalidateAfterFollowChange(requesterId, me.id),
     ]);
-
-    const notification = await createNotification({
-      recipient: requesterId,
-      sender: me.id,
-      type: "follow",
-      title: "Follow request accepted",
-      message: `${me_?.name ?? "Someone"} accepted your follow request`,
-      metadata: { followId: follow._id, status: "accepted" },
-      actionUrl: `/profile/${me.id}`,
-    });
 
     const io = safeIo();
     if (notification) sendNotificationViaSocket(io, requesterId, notification);
@@ -240,7 +264,7 @@ export const acceptFollowRequest = async (c: Context) => {
     });
     io?.to(me.id).emit("creator:followerCountUpdated", {
       creatorId: me.id,
-      followerCount: await getFollowerCount(me.id),
+      followerCount,
     });
     io?.to(`following-list:${requesterId}`).emit("creator:followingAdded", {
       followerId: requesterId,
@@ -251,8 +275,6 @@ export const acceptFollowRequest = async (c: Context) => {
         profilePic: me_?.profilePic,
       },
     });
-
-    await invalidateAfterFollowChange(requesterId, me.id);
 
     return c.json({ message: "Follow request accepted", follow, notification });
   } catch (error) {

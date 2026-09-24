@@ -211,7 +211,22 @@ export const markMessageAsRead = async (c: Context) => {
 
     const userId = user.id; // FIXED: was user._id
 
-    if (!(await canAccessMessageRoom(message, userId))) {
+    // The receipt payload's name/profilePic (the JWT only has id/email) is
+    // loaded alongside the access check instead of after the save. This is
+    // only a hint for whether that load is needed — null-safe, so a legacy
+    // readBy entry without a user can't fail the request before the access
+    // check; the real check below runs after it, exactly as before.
+    const mayEmitReceipt =
+      !!io &&
+      !!message.sender &&
+      !message.readBy?.some((r) => r?.user?.toString() === userId);
+    const [canAccess, prefetchedReader] = await Promise.all([
+      canAccessMessageRoom(message, userId),
+      mayEmitReceipt
+        ? User.findById(userId).select("name profilePic")
+        : Promise.resolve(null),
+    ]);
+    if (!canAccess) {
       return c.json({ error: "Not authorized to mark this message read" }, 403);
     }
 
@@ -227,17 +242,18 @@ export const markMessageAsRead = async (c: Context) => {
       });
       await message.save();
 
-      // Emit to original message sender so they see the read receipt
+      // Emit to original message sender so they see the read receipt.
+      // (Reaching here means the exact check above found no entry for this
+      // user without throwing, so the null-safe hint agreed and the reader
+      // was prefetched.)
       if (io && message.sender) {
-        // Load name/profilePic for the receipt payload (JWT only has id/email)
-        const readerDoc = await User.findById(userId).select("name profilePic");
         io.to(message.sender.toString()).emit("message:read", {
           messageId: message._id,
           readBy: {
             user: {
               _id: userId,
-              name: readerDoc?.name ?? user.email,
-              profilePic: readerDoc?.profilePic,
+              name: prefetchedReader?.name ?? user.email,
+              profilePic: prefetchedReader?.profilePic,
             },
             readAt: new Date(),
           },
@@ -269,47 +285,79 @@ export const markMessagesAsRead = async (c: Context) => {
     const validIds = messageIds.filter((id) =>
       mongoose.Types.ObjectId.isValid(id),
     );
-    const candidates = await Message.find({ _id: { $in: validIds } });
+    // Only the fields the access check and the receipt need.
+    const candidates = await Message.find({ _id: { $in: validIds } })
+      .select("conversationId groupId server sender readBy")
+      .lean();
     // Silently drop any message this caller isn't authorized to touch,
     // rather than failing the whole batch over one bad id — a legitimate
     // client only ever batches ids from rooms it actually has access to, so
     // this only ever matters for a forged/mixed-in id, and dropping it
     // quietly avoids leaking whether that message exists at all.
-    const authorizationChecks = await Promise.all(
-      candidates.map((message) => canAccessMessageRoom(message, userId)),
-    );
+    //
+    // A batch almost always comes from one room, so the access check runs
+    // once per distinct room (same precedence canAccessMessageRoom uses:
+    // conversation, then group, then server) instead of once per message.
+    const accessByRoom = new Map<string, Promise<boolean>>();
+    const canAccess = (message: (typeof candidates)[number]) => {
+      const roomKey = message.conversationId
+        ? `c:${message.conversationId}`
+        : message.groupId
+          ? `g:${message.groupId}`
+          : message.server
+            ? `s:${message.server}`
+            : "none";
+      let check = accessByRoom.get(roomKey);
+      if (!check) {
+        check = canAccessMessageRoom(message, userId);
+        accessByRoom.set(roomKey, check);
+      }
+      return check;
+    };
+
+    // Reader info (loaded once) doesn't depend on the access checks.
+    const [authorizationChecks, readerDoc] = await Promise.all([
+      Promise.all(candidates.map(canAccess)),
+      User.findById(userId).select("name profilePic"),
+    ]);
     const messages = candidates.filter((_, i) => authorizationChecks[i]);
 
-    // Load reader info once
-    const readerDoc = await User.findById(userId).select("name profilePic");
     const readAt = new Date();
     const readReceipt = {
       user: new mongoose.Types.ObjectId(userId),
       readAt,
     };
 
-    for (const message of messages) {
-      const alreadyRead = message.readBy?.some(
-        (r) => r.user.toString() === userId,
+    const toMark = messages.filter(
+      (message) => !message.readBy?.some((r) => r.user.toString() === userId),
+    );
+    // One write for the whole batch instead of a save() per message in
+    // series. The readBy.user guard also keeps a concurrent duplicate request
+    // from pushing the same receipt twice.
+    if (toMark.length > 0) {
+      await Message.updateMany(
+        {
+          _id: { $in: toMark.map((message) => message._id) },
+          "readBy.user": { $ne: readReceipt.user },
+        },
+        { $push: { readBy: readReceipt } },
       );
-      if (!alreadyRead) {
-        if (!message.readBy) message.readBy = [];
-        message.readBy.push({ ...readReceipt });
-        await message.save();
+    }
 
-        if (io && message.sender) {
-          io.to(message.sender.toString()).emit("message:read", {
-            messageId: message._id,
-            readBy: {
-              user: {
-                _id: userId,
-                name: readerDoc?.name ?? user.email,
-                profilePic: readerDoc?.profilePic,
-              },
-              readAt,
+    if (io) {
+      for (const message of toMark) {
+        if (!message.sender) continue;
+        io.to(message.sender.toString()).emit("message:read", {
+          messageId: message._id,
+          readBy: {
+            user: {
+              _id: userId,
+              name: readerDoc?.name ?? user.email,
+              profilePic: readerDoc?.profilePic,
             },
-          });
-        }
+            readAt,
+          },
+        });
       }
     }
 

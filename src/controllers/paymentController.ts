@@ -17,7 +17,7 @@ import {
   validatePaymentVerification,
   validateWebhookSignature,
 } from "../lib/razorpayClient.ts";
-import { createNotification, sendNotificationViaSocket } from "./notificationController.ts";
+import { notifyInBackground } from "./notificationController.ts";
 import { getIoInstance } from "../config/socket.ts";
 import { invalidateAfterUserUpdate } from "../lib/cacheInvalidation.ts";
 
@@ -201,16 +201,21 @@ async function markTipSucceeded(razorpayOrderId: string, razorpayPaymentId: stri
   );
   if (tip) {
     const io = getIoInstance();
-    const sender = await User.findById(tip.sender).select("name");
-    const notification = await createNotification({
-      recipient: tip.recipient.toString(),
-      sender: tip.sender.toString(),
-      type: "tip_received",
-      title: "You received a tip!",
-      message: `${sender?.name || "Someone"} sent you a ₹${(tip.amountPaise / 100).toFixed(2)} tip${tip.message ? `: "${tip.message}"` : ""}.`,
-      metadata: { amountPaise: tip.amountPaise },
-    });
-    if (notification) sendNotificationViaSocket(io, tip.recipient.toString(), notification);
+    // The sender-name lookup and the notification aren't part of what the
+    // caller returns, so neither holds it up (see notifyInBackground).
+    void User.findById(tip.sender)
+      .select("name")
+      .then((sender) => {
+        notifyInBackground(io, {
+          recipient: tip.recipient.toString(),
+          sender: tip.sender.toString(),
+          type: "tip_received",
+          title: "You received a tip!",
+          message: `${sender?.name || "Someone"} sent you a ₹${(tip.amountPaise / 100).toFixed(2)} tip${tip.message ? `: "${tip.message}"` : ""}.`,
+          metadata: { amountPaise: tip.amountPaise },
+        });
+      })
+      .catch((err) => console.error("Failed to notify tip recipient:", err));
   }
   return tip;
 }

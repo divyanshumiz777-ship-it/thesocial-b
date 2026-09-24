@@ -374,11 +374,14 @@ export const searchChannels = async (c: Context) => {
     return c.json({ error: "Query required" }, 400);
   }
   const filter = { name: { $regex: query, $options: "i" } };
-  const total = await Channel.countDocuments(filter);
-  const channels = await Channel.find(filter)
-    .sort({ createdAt: -1 })
-    .skip(skip)
-    .limit(limit)
-    .lean();
+  // Independent reads, issued together.
+  const [total, channels] = await Promise.all([
+    Channel.countDocuments(filter),
+    Channel.find(filter)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+  ]);
   return c.json({ channels, total, limit, skip }, 200);
 };

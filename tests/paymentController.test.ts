@@ -21,10 +21,25 @@ vi.mock("../src/models/Reel.ts", () => ({
 vi.mock("../src/models/User.ts", () => ({
   default: { findById: vi.fn(), updateOne: vi.fn() },
 }));
-vi.mock("../src/controllers/notificationController.ts", () => ({
-  createNotification: vi.fn(),
-  sendNotificationViaSocket: vi.fn(),
-}));
+vi.mock("../src/controllers/notificationController.ts", () => {
+  const createNotification = vi.fn();
+  const sendNotificationViaSocket = vi.fn();
+  return {
+    createNotification,
+    sendNotificationViaSocket,
+    // Mirrors the real helper (covered in notificationController.test.ts):
+    // create the notification, then push it to the recipient's room —
+    // without the caller awaiting either.
+    notifyInBackground: vi.fn((io: any, data: any) => {
+      void Promise.resolve(createNotification(data)).then((n: any) => {
+        if (n) sendNotificationViaSocket(io, data.recipient, n);
+      });
+    }),
+  };
+});
+
+// The tip notification is delivered after the handler returns.
+const flushBackgroundWork = () => new Promise((resolve) => setImmediate(resolve));
 vi.mock("../src/config/socket.ts", () => ({
   getIoInstance: vi.fn(() => ({})),
 }));
@@ -357,6 +372,7 @@ describe("verifyTipPayment", () => {
       body: { razorpay_order_id: "order_1", razorpay_payment_id: "pay_1", razorpay_signature: "sig" },
     });
     await verifyTipPayment(c);
+    await flushBackgroundWork();
 
     expect(Tip.findOneAndUpdate).toHaveBeenCalledWith(
       { razorpayOrderId: "order_1", status: "pending" },
@@ -373,6 +389,7 @@ describe("verifyTipPayment", () => {
       body: { razorpay_order_id: "order_1", razorpay_payment_id: "pay_1", razorpay_signature: "sig" },
     });
     await verifyTipPayment(c);
+    await flushBackgroundWork();
 
     expect(createNotification).not.toHaveBeenCalled();
     expect(calls[0].body).toEqual({ success: true, alreadyProcessed: true });

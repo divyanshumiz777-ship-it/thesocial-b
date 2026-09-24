@@ -31,11 +31,32 @@ export const createNotification = async (data: {
     // mutedUsers list is checked against the sender. There is deliberately no
     // reverse check here — muting someone must never suppress notifications
     // going TO them, only notifications coming FROM them.
-    if (data.sender && data.recipient && data.sender !== data.recipient) {
-      const [recipient, sender] = await Promise.all([
-        User.findById(data.recipient).select("blockedUsers mutedUsers"),
-        User.findById(data.sender).select("blockedUsers"),
+    //
+    // The same two user reads also carry the fields the returned notification
+    // is populated with (sender name/profilePic, recipient name), replacing
+    // the old create → findById → populate re-read: 4 sequential round
+    // trips down to 2, or 1 when there's no block check to wait for (the
+    // reads then run alongside the insert).
+    const needsBlockCheck = !!(
+      data.sender &&
+      data.recipient &&
+      data.sender !== data.recipient
+    );
+    const loadUsers = () =>
+      Promise.all([
+        User.findById(data.recipient)
+          .select("name blockedUsers mutedUsers")
+          .lean(),
+        data.sender
+          ? User.findById(data.sender).select("name profilePic blockedUsers").lean()
+          : Promise.resolve(null),
       ]);
+
+    let recipient: Awaited<ReturnType<typeof loadUsers>>[0];
+    let sender: Awaited<ReturnType<typeof loadUsers>>[1];
+    let notification;
+    if (needsBlockCheck) {
+      [recipient, sender] = await loadUsers();
       const recipientBlockedSender = recipient?.blockedUsers?.some(
         (u) => u?.toString() === data.sender
       );
@@ -48,13 +69,28 @@ export const createNotification = async (data: {
       if (recipientBlockedSender || senderBlockedRecipient || recipientMutedSender) {
         return null;
       }
+      notification = await Notification.create(data);
+    } else {
+      [[recipient, sender], notification] = await Promise.all([
+        loadUsers(),
+        Notification.create(data),
+      ]);
     }
 
-    const notification = await Notification.create(data);
-    const populatedNotification = await Notification.findById(notification._id)
-      .populate("sender", "name profilePic")
-      .populate("recipient", "name")
-      .lean();
+    // Same shape the lean populate produced: the stored fields, with
+    // sender/recipient replaced by the selected user fields (null when the
+    // referenced user doesn't exist; an unset sender stays unset).
+    const populatedNotification: Record<string, any> = notification.toObject();
+    if (populatedNotification.sender != null) {
+      populatedNotification.sender = sender
+        ? { _id: sender._id, name: sender.name, profilePic: sender.profilePic }
+        : null;
+    }
+    if (populatedNotification.recipient != null) {
+      populatedNotification.recipient = recipient
+        ? { _id: recipient._id, name: recipient.name }
+        : null;
+    }
 
     // Fire-and-forget — a push failure (or no subscriptions/VAPID unset)
     // never blocks notification creation; the in-app notification already
@@ -245,4 +281,24 @@ export const sendNotificationViaSocket = (
   if (io) {
     io.to(recipientId).emit("notification", notification);
   }
+};
+
+/**
+ * Creates a notification and pushes it to the recipient's socket room
+ * WITHOUT the caller waiting on it. createNotification costs its own round
+ * trips (block check, insert), and awaiting it inline before responding is a
+ * recurring source of write latency — a request should only wait for its own
+ * write, never for someone else's notification row. Use this whenever the
+ * response doesn't include the notification. createNotification already
+ * swallows its own errors (resolving null); the catch covers the socket push.
+ */
+export const notifyInBackground = (
+  io: Server | undefined,
+  data: Parameters<typeof createNotification>[0]
+): void => {
+  void createNotification(data)
+    .then((notification) => {
+      if (notification) sendNotificationViaSocket(io, data.recipient, notification);
+    })
+    .catch((error) => console.error("Background notification failed:", error));
 };

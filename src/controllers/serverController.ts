@@ -22,10 +22,11 @@ import { uploadOnCloudinary } from "../lib/cloudinary.ts";
 import { nanoid } from "nanoid";
 import Invite from "../models/Invite.ts";
 import { checkPermission } from "../lib/permissionHelper.ts";
+import { deferFailure } from "../lib/deferFailure.ts";
 import { Buffer } from "node:buffer";
 import {
   createNotification,
-  sendNotificationViaSocket,
+  notifyInBackground,
 } from "./notificationController.ts";
 import AuditLog from "../models/AuditLog.ts";
 import { invalidateAfterServerUpdate } from "../lib/cacheInvalidation.ts";
@@ -54,16 +55,20 @@ export const searchServers = async (c: Context) => {
       visibility: "public",
       "privacy.showInSearch": { $ne: false },
     };
-    const total = await DiscordServer.countDocuments(filter);
-    const docs = await DiscordServer.find(filter)
-      .sort(sortBy)
-      .skip(skip)
-      .limit(limit)
-      .select(
-        "name description imageUrl visibility members channels onlineCount owner createdAt"
-      )
-      .populate({ path: "owner", select: "name profilePic" })
-      .lean();
+    // Independent reads (this runs per keystroke in the sidebar search) —
+    // the count used to finish before the page query started.
+    const [total, docs] = await Promise.all([
+      DiscordServer.countDocuments(filter),
+      DiscordServer.find(filter)
+        .sort(sortBy)
+        .skip(skip)
+        .limit(limit)
+        .select(
+          "name description imageUrl visibility members channels onlineCount owner createdAt"
+        )
+        .populate({ path: "owner", select: "name profilePic" })
+        .lean(),
+    ]);
 
     // Curated result cards — rich enough to render without an icon-only list,
     // and without leaking the full member roster / ban / mute subdocs.
@@ -322,6 +327,67 @@ export const createServer = async (
   }
 };
 
+/**
+ * Rebuilds exactly what `.populate({ path: "categories", populate: { path:
+ * "channels" } })` produced — the server's categories in stored order, each
+ * with its channels in stored order, dangling references dropped — from
+ * category/channel lists fetched by server id in parallel with the server
+ * itself. Anything referenced but not in those lists (a doc whose `server`
+ * field doesn't point here — not something the create paths produce) is
+ * fetched by id, so the result can never silently lose a populated entry.
+ */
+async function resolveServerCategories(
+  categoryIds: unknown[],
+  byServerCategories: any[],
+  byServerChannels: any[]
+) {
+  const catById = new Map<string, any>(
+    byServerCategories.map((cat) => [String(cat._id), cat])
+  );
+  // Only well-formed ids go to the fallback fetch: populate silently dropped
+  // a null/garbage ref, and an $in containing one would throw a CastError.
+  const fetchable = (id: string) => mongoose.Types.ObjectId.isValid(id);
+  const missingCatIds = [
+    ...new Set(
+      categoryIds.map(String).filter((id) => !catById.has(id) && fetchable(id))
+    ),
+  ];
+  if (missingCatIds.length) {
+    for (const cat of await Category.find({ _id: { $in: missingCatIds } }).lean()) {
+      catById.set(String(cat._id), cat);
+    }
+  }
+  const orderedCats = categoryIds
+    .map((id) => catById.get(String(id)))
+    .filter(Boolean);
+
+  const channelById = new Map<string, any>(
+    byServerChannels.map((ch) => [String(ch._id), ch])
+  );
+  const missingChannelIds = [
+    ...new Set(
+      orderedCats
+        .flatMap((cat) => (Array.isArray(cat.channels) ? cat.channels : []).map(String))
+        .filter((id: string) => !channelById.has(id) && fetchable(id))
+    ),
+  ];
+  if (missingChannelIds.length) {
+    for (const ch of await Channel.find({ _id: { $in: missingChannelIds } }).lean()) {
+      channelById.set(String(ch._id), ch);
+    }
+  }
+
+  return orderedCats.map((cat) => ({
+    ...cat,
+    // A missing/null `channels` passes through untouched, as populate left it.
+    channels: Array.isArray(cat.channels)
+      ? cat.channels
+          .map((id: unknown) => channelById.get(String(id)))
+          .filter(Boolean)
+      : cat.channels,
+  }));
+}
+
 export const getServerById = async (c: Context) => {
   const { id: serverId } = c.req.param();
   const viewer = c.get("user");
@@ -333,29 +399,52 @@ export const getServerById = async (c: Context) => {
 
     logger.debug({ serverId }, "getServerById: querying server");
 
-    const [server, serverMembersRaw, viewerBlocked, blockedByOthers] =
-      await Promise.all([
-        DiscordServer.findById(serverId)
-          .populate({ path: "owner", select: "name profilePic" })
-          .populate({
-            path: "categories",
-            populate: { path: "channels", model: "Channel" },
-          })
-          .lean(),
-        ServerMember.find({ server: serverId })
-          .populate("user", "name profilePic")
-          .lean(),
-        User.findById(viewer?.id).select("blockedUsers").lean(),
-        // Both directions, matching the block-enforcement convention used by
-        // searchUsers/getAllUsers: a blocked relationship hides you from each
-        // other everywhere, including shared community member lists.
-        User.find({ blockedUsers: viewer?.id }, "_id").lean(),
-      ]);
+    const [
+      serverDoc,
+      serverCategories,
+      serverChannels,
+      serverMembersRaw,
+      viewerBlocked,
+      blockedByOthers,
+    ] = await Promise.all([
+      DiscordServer.findById(serverId)
+        // The embedded roster is replaced by the ServerMember list below, so
+        // it isn't fetched at all.
+        .select("-members")
+        .populate({ path: "owner", select: "name profilePic" })
+        .lean(),
+      // Categories and channels are fetched by server id in this same round
+      // trip rather than through the nested categories → channels populate,
+      // which added two more dependent round trips. Stitched back into
+      // stored order by resolveServerCategories below.
+      Category.find({ server: serverId }).lean(),
+      Channel.find({ server: serverId }).lean(),
+      ServerMember.find({ server: serverId })
+        .populate("user", "name profilePic")
+        .lean(),
+      User.findById(viewer?.id).select("blockedUsers").lean(),
+      // Both directions, matching the block-enforcement convention used by
+      // searchUsers/getAllUsers: a blocked relationship hides you from each
+      // other everywhere, including shared community member lists.
+      User.find({ blockedUsers: viewer?.id }, "_id").lean(),
+    ]);
 
-    if (!server) {
+    if (!serverDoc) {
       logger.warn({ serverId }, "getServerById: server not found");
       return c.json({ message: "Server not found" }, 404);
     }
+
+    const server = {
+      ...serverDoc,
+      // A missing/null `categories` passes through untouched, as populate did.
+      categories:
+        serverDoc.categories &&
+        (await resolveServerCategories(
+          serverDoc.categories,
+          serverCategories,
+          serverChannels
+        )),
+    };
 
     const hiddenUserIds = new Set<string>([
       ...(viewerBlocked?.blockedUsers ?? []).map((u) => u.toString()),
@@ -762,7 +851,14 @@ export const acceptInvite = async (
   const user = c.get("user");
 
   try {
-    const invite = await Invite.findOne({ code: inviteCode });
+    // The joiner's name (for the memberJoined emit) doesn't depend on the
+    // invite, so it's read alongside it — deferred, since the old code only
+    // read it after the join writes (its failure must not affect the 404/400
+    // or already-a-member responses).
+    const [invite, readNewUser] = await Promise.all([
+      Invite.findOne({ code: inviteCode }),
+      deferFailure(User.findById(user.id).select("name").lean()),
+    ]);
     if (!invite) return c.json({ error: "Invalid invite code" }, 404);
     if (invite.expiresAt && invite.expiresAt < new Date()) {
       return c.json({ error: "This invite has expired" }, 400);
@@ -778,19 +874,26 @@ export const acceptInvite = async (
       });
     }
 
-    const updatedServer = await DiscordServer.findByIdAndUpdate(
-      serverId,
-      { $addToSet: { members: { user: user.id, roles: ["member"] } } },
-      { new: true }
-    );
-    await ServerMember.findOneAndUpdate(
-      { server: serverId, user: user.id },
-      { $set: { roles: ["member"] } },
-      { upsert: true }
-    );
-    await User.findByIdAndUpdate(user.id, { $addToSet: { servers: serverId } });
+    // The three membership writes are independent, so they go out together.
+    const [updatedServer] = await Promise.all([
+      DiscordServer.findByIdAndUpdate(
+        serverId,
+        { $addToSet: { members: { user: user.id, roles: ["member"] } } },
+        { new: true }
+      ),
+      ServerMember.findOneAndUpdate(
+        { server: serverId, user: user.id },
+        { $set: { roles: ["member"] } },
+        { upsert: true }
+      ),
+      User.updateOne({ _id: user.id }, { $addToSet: { servers: serverId } }),
+    ]);
+    // The roster get-server serves just changed, and this path never evicted
+    // it: members refetching on the events below got the pre-join cached
+    // copy (the recurring stale-get-server bug class). Before the emits.
+    await invalidateAfterServerUpdate(String(serverId));
 
-    const newUser = await User.findById(user.id).select("name").lean();
+    const newUser = readNewUser();
     const io = c.get("io" as any) as Server | undefined;
     if (io) {
       io.to(serverId.toString()).emit("memberJoined", {
@@ -823,13 +926,15 @@ export const getAllServers = async (c: Context) => {
     // Same visibility/privacy rule as searchServers — a directory listing
     // must not include private servers just because no query was given.
     const filter = { visibility: "public", "privacy.showInSearch": { $ne: false } };
-    const totalServers = await DiscordServer.countDocuments(filter);
-
-    const servers = await DiscordServer.find(filter)
-      .populate("owner", "name profilePic")
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit);
+    // Independent reads — the count used to finish before the page started.
+    const [totalServers, servers] = await Promise.all([
+      DiscordServer.countDocuments(filter),
+      DiscordServer.find(filter)
+        .populate("owner", "name profilePic")
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+    ]);
 
     if (servers.length === 0 && totalServers === 0) {
       return c.json({ message: "No servers found" }, 404);
@@ -859,17 +964,26 @@ export const getUnreadCounts = async (c: Context) => {
     return c.json({ error: "Invalid ID format" }, 400);
   }
   try {
-    const channels = await Channel.find({ server: serverId }).select("_id");
+    // Polled every 30s by every open community view, so the two reads are
+    // issued together instead of the read-status query waiting on the
+    // channel ids. ChannelReadStatus has no server field, so it's keyed on
+    // the user alone (the {user, channel} index prefix) and narrowed to this
+    // server's channels below. lean() is safe for lastReadAt: a status
+    // without one contributes no filter either way, i.e. a count of 0 — the
+    // same result the hydrated Date.now default produced.
+    const [channels, allReadStatuses] = await Promise.all([
+      Channel.find({ server: serverId }).select("_id").lean(),
+      ChannelReadStatus.find({ user: user.id })
+        .select("channel lastReadAt")
+        .lean(),
+    ]);
     const channelIds = channels.map((c: any) => c._id);
     if (channelIds.length === 0) return c.json({ counts: {} }, 200);
 
-    const readStatuses = await ChannelReadStatus.find({
-      user: user.id,
-      channel: { $in: channelIds },
-    }).select("channel lastReadAt lastReadMessage");
-
+    const serverChannelIds = new Set(channelIds.map(String));
     const statusByChannel = new Map<string, { lastReadAt?: Date }>();
-    for (const rs of readStatuses) {
+    for (const rs of allReadStatuses) {
+      if (!serverChannelIds.has(String(rs.channel))) continue;
       statusByChannel.set(String(rs.channel), { lastReadAt: rs.lastReadAt });
     }
 
@@ -1142,17 +1256,28 @@ export const banMember = async (c: Context) => {
   }
   if (!reason) return c.json({ error: "Reason is required" }, 400);
   try {
-    const server = await DiscordServer.findById(serverId).select("owner name").lean();
+    // All four reads are independent, so they go out together; the checks
+    // below still run in their original order, all before any write. The
+    // last three used to run as their own parallel group after the server
+    // checks, so their failures (e.g. a target id that passes isValid but
+    // not the query cast) are deferred to exactly that point.
+    const [server, readPermission, readTargetExists, readAlreadyBanned] = await Promise.all([
+      DiscordServer.findById(serverId).select("owner name").lean(),
+      deferFailure(checkPermission(serverId, actorId, "ban member")),
+      // Existence only — not the user's whole document.
+      deferFailure(User.exists({ _id: userToBanId })),
+      deferFailure(
+        ServerMember.exists({ server: serverId, user: userToBanId, "banned.isBanned": true })
+      ),
+    ]);
     if (!server) return c.json({ error: "Server not found" }, 404);
     if (server.owner.toString() === userToBanId) {
       return c.json({ error: "The server owner can't be banned." }, 403);
     }
+    const hasPermission = readPermission();
+    const userToBanExists = readTargetExists();
+    const userAlreadyBanned = readAlreadyBanned();
 
-    const [hasPermission, userToBanExists, userAlreadyBanned] = await Promise.all([
-      checkPermission(serverId, actorId, "ban member"),
-      User.findById(userToBanId).lean(),
-      ServerMember.exists({ server: serverId, user: userToBanId, "banned.isBanned": true }),
-    ]);
     if (!hasPermission)
       return c.json(
         { error: "You do not have permission to ban members." },
@@ -1162,7 +1287,9 @@ export const banMember = async (c: Context) => {
     if (userAlreadyBanned)
       return c.json({ error: "User is already banned" }, 400);
 
-    const updatedServer = await DiscordServer.findOneAndUpdate(
+    // updateOne: the result was only null-checked, and { new: true } shipped
+    // back the whole server document to do it.
+    const banResult = await DiscordServer.updateOne(
       {
         _id: serverId,
         "members.user": userToBanId,
@@ -1175,31 +1302,24 @@ export const banMember = async (c: Context) => {
             bannedBy: actorId,
           },
         },
-      },
-      { new: true }
-    );
-    if (!updatedServer) return c.json({ error: "Server not found" }, 404);
-
-    await ServerMember.updateOne(
-      { server: serverId, user: userToBanId },
-      { $set: { banned: { isBanned: true, reason, bannedBy: actorId } } }
-    );
-
-    await User.findOneAndUpdate(
-      {
-        _id: userToBanId,
-      },
-      {
-        $pull: {
-          servers: serverId,
-        },
       }
     );
+    if (banResult.matchedCount === 0) return c.json({ error: "Server not found" }, 404);
+
+    // Independent follow-up writes, issued together.
+    await Promise.all([
+      ServerMember.updateOne(
+        { server: serverId, user: userToBanId },
+        { $set: { banned: { isBanned: true, reason, bannedBy: actorId } } }
+      ),
+      User.updateOne({ _id: userToBanId }, { $pull: { servers: serverId } }),
+    ]);
     io.to(serverId.toString()).emit("memberBanned", { userToBanId, serverId });
     void fireWebhooksForEvent(serverId.toString(), "member_banned", { userId: userToBanId, reason }, io);
     await invalidateAfterServerUpdate(serverId);
 
-    const banNotification = await createNotification({
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: userToBanId,
       type: "banned",
       title: "You were banned from a server",
@@ -1207,7 +1327,6 @@ export const banMember = async (c: Context) => {
       actionUrl: `/appeal?serverId=${serverId}&action=ban`,
       metadata: { serverId, serverName: server.name },
     });
-    if (banNotification) sendNotificationViaSocket(io, userToBanId, banNotification);
 
     return c.json({ message: "Member banned successfully" }, 200);
   } catch (error) {
@@ -1276,17 +1395,27 @@ export const muteMember = async (c: Context) => {
     return c.json({ error: "Duration (in ms) is required" }, 400);
 
   try {
-    const server = await DiscordServer.findById(serverId).select("owner name").lean();
+    // All four reads are independent, so they go out together; the checks
+    // below still run in their original order, all before any write. The
+    // last three used to run as their own parallel group after the server
+    // checks, so their failures are deferred to exactly that point (see
+    // banMember).
+    const [server, readPermission, readMemberExists, readAlreadyMuted] = await Promise.all([
+      DiscordServer.findById(serverId).select("owner name").lean(),
+      deferFailure(checkPermission(serverId, actorId, "mute member")),
+      deferFailure(ServerMember.exists({ server: serverId, user: userToMuteId })),
+      deferFailure(
+        ServerMember.exists({ server: serverId, user: userToMuteId, "muted.isMuted": true })
+      ),
+    ]);
     if (!server) return c.json({ error: "Server not found" }, 404);
     if (server.owner.toString() === userToMuteId) {
       return c.json({ error: "The server owner can't be muted." }, 403);
     }
+    const hasPermission = readPermission();
+    const memberToMute = readMemberExists();
+    const userAlreadyMuted = readAlreadyMuted();
 
-    const [hasPermission, memberToMute, userAlreadyMuted] = await Promise.all([
-      checkPermission(serverId, actorId, "mute member"),
-      ServerMember.exists({ server: serverId, user: userToMuteId }),
-      ServerMember.exists({ server: serverId, user: userToMuteId, "muted.isMuted": true }),
-    ]);
     if (!hasPermission) {
       return c.json(
         { error: "You do not have permission to mute members." },
@@ -1301,24 +1430,26 @@ export const muteMember = async (c: Context) => {
     }
     const expiresAt = new Date(Date.now() + duration);
 
-    await DiscordServer.findOneAndUpdate(
-      { _id: serverId, "members.user": userToMuteId },
-      {
-        $set: {
-          "members.$.muted": {
-            isMuted: true,
-            reason: reason,
-            mutedBy: actorId,
-            expiresAt: expiresAt,
+    // Independent writes (the first's result was never read), issued together.
+    await Promise.all([
+      DiscordServer.updateOne(
+        { _id: serverId, "members.user": userToMuteId },
+        {
+          $set: {
+            "members.$.muted": {
+              isMuted: true,
+              reason: reason,
+              mutedBy: actorId,
+              expiresAt: expiresAt,
+            },
           },
-        },
-      },
-      { new: true }
-    );
-    await ServerMember.updateOne(
-      { server: serverId, user: userToMuteId },
-      { $set: { muted: { isMuted: true, reason, mutedBy: actorId, expiresAt } } }
-    );
+        }
+      ),
+      ServerMember.updateOne(
+        { server: serverId, user: userToMuteId },
+        { $set: { muted: { isMuted: true, reason, mutedBy: actorId, expiresAt } } }
+      ),
+    ]);
     await invalidateAfterServerUpdate(serverId);
 
     io.to(serverId.toString()).emit("memberMuted", {
@@ -1328,7 +1459,8 @@ export const muteMember = async (c: Context) => {
     });
     void fireWebhooksForEvent(serverId.toString(), "member_muted", { userId: userToMuteId, reason, expiresAt }, io);
 
-    const muteNotification = await createNotification({
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: userToMuteId,
       type: "muted",
       title: "You were muted in a server",
@@ -1336,7 +1468,6 @@ export const muteMember = async (c: Context) => {
       actionUrl: `/appeal?serverId=${serverId}&action=mute`,
       metadata: { serverId, serverName: server.name, muteExpiresAt: expiresAt },
     });
-    if (muteNotification) sendNotificationViaSocket(io, userToMuteId, muteNotification);
 
     return c.json({ message: "Member muted successfully" }, 200);
   } catch (error) {
@@ -1409,7 +1540,18 @@ export const joinPublicServer = async (
   }
 
   try {
-    const server = await DiscordServer.findById(serverId);
+    // Independent reads, issued together (the checks below still run in
+    // their original order). Only owner/name/visibility are read from the
+    // server — not the whole doc with its members/joinRequests arrays. Kept
+    // hydrated (not lean) on purpose: servers created before `visibility`
+    // existed rely on its schema default ("public") being applied.
+    const [server, existingMember] = await Promise.all([
+      DiscordServer.findById(serverId).select("owner name visibility"),
+      ServerMember.findOne({
+        server: serverId,
+        user: user.id,
+      }).lean(),
+    ]);
     if (!server) {
       return c.json({ error: "Server not found" }, 404);
     }
@@ -1420,10 +1562,6 @@ export const joinPublicServer = async (
       );
     }
 
-    const existingMember = await ServerMember.findOne({
-      server: serverId,
-      user: user.id,
-    }).lean();
     if (existingMember?.banned?.isBanned) {
       return c.json({ error: "You have been banned from this server." }, 403);
     }
@@ -1431,15 +1569,19 @@ export const joinPublicServer = async (
       return c.json({ error: "You are already a member of this server" }, 400);
     }
 
-    await DiscordServer.findByIdAndUpdate(serverId, {
-      $push: { members: { user: user.id, roles: ["member"] } },
-    });
-    await ServerMember.findOneAndUpdate(
-      { server: serverId, user: user.id },
-      { $set: { roles: ["member"] } },
-      { upsert: true },
-    );
-    await User.findByIdAndUpdate(user.id, { $addToSet: { servers: serverId } });
+    // The three membership writes are independent, so they go out together.
+    await Promise.all([
+      DiscordServer.updateOne(
+        { _id: serverId },
+        { $push: { members: { user: user.id, roles: ["member"] } } }
+      ),
+      ServerMember.findOneAndUpdate(
+        { server: serverId, user: user.id },
+        { $set: { roles: ["member"] } },
+        { upsert: true },
+      ),
+      User.updateOne({ _id: user.id }, { $addToSet: { servers: serverId } }),
+    ]);
 
     await invalidateAfterServerUpdate(serverId);
 
@@ -1458,7 +1600,8 @@ export const joinPublicServer = async (
     }
 
     if (server.owner.toString() !== user.id) {
-      const notification = await createNotification({
+      // Not awaited — the response doesn't include it (see notifyInBackground).
+      notifyInBackground(io, {
         recipient: server.owner.toString(),
         sender: user.id,
         type: "member_joined",
@@ -1467,7 +1610,6 @@ export const joinPublicServer = async (
         metadata: { serverId: server._id, serverName: server.name, newMemberId: user.id },
         actionUrl: `/community/${server._id}`,
       });
-      if (io && notification) sendNotificationViaSocket(io, server.owner.toString(), notification);
     }
 
     return c.json({ message: "Joined server successfully", serverId }, 200);
@@ -1488,7 +1630,12 @@ export const requestJoinServer = async (
   }
 
   try {
-    const server = await DiscordServer.findById(serverId);
+    // Independent reads, issued together; the checks below still run in
+    // their original order.
+    const [server, isMember] = await Promise.all([
+      DiscordServer.findById(serverId),
+      ServerMember.exists({ server: serverId, user: user.id }),
+    ]);
     if (!server) {
       return c.json({ error: "Server not found" }, 404);
     }
@@ -1503,7 +1650,6 @@ export const requestJoinServer = async (
       );
     }
 
-    const isMember = await ServerMember.exists({ server: serverId, user: user.id });
     if (isMember) {
       return c.json({ error: "You are already a member of this server" }, 400);
     }
@@ -1523,19 +1669,27 @@ export const requestJoinServer = async (
       );
     }
 
-    await DiscordServer.findByIdAndUpdate(serverId, {
-      $push: {
-        joinRequests: {
-          user: user.id,
-          requestedAt: new Date(),
-          status: "pending",
-        },
-      },
-    });
+    // The requester's name (for the notification and the emit) doesn't
+    // depend on the write, so it's read alongside it.
+    const [, requestUser] = await Promise.all([
+      DiscordServer.updateOne(
+        { _id: serverId },
+        {
+          $push: {
+            joinRequests: {
+              user: user.id,
+              requestedAt: new Date(),
+              status: "pending",
+            },
+          },
+        }
+      ),
+      User.findById(user.id).select("name profilePic"),
+    ]);
 
-    const requestUser = await User.findById(user.id).select("name profilePic");
-
-    const notification = await createNotification({
+    const io = c.get("io" as any) as Server | undefined;
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: server.owner.toString(),
       sender: user.id,
       type: "join_request",
@@ -1549,11 +1703,7 @@ export const requestJoinServer = async (
       actionUrl: `/community/${server._id}?openSettings=join-requests`,
     });
 
-    const io = c.get("io" as any) as Server | undefined;
     if (io) {
-      if (notification) {
-        sendNotificationViaSocket(io, server.owner.toString(), notification);
-      }
       io.to(server.owner.toString()).emit("joinRequest", {
         serverId,
         userId: user.id,
@@ -1632,44 +1782,58 @@ export const approveJoinRequest = async (
   }
 
   try {
-    const server = await DiscordServer.findById(serverId);
+    // Independent reads, issued together. The admin-role read only matters
+    // when the caller isn't the owner (it's just discarded otherwise), and
+    // nothing is written until the permission check below passes. The
+    // requester lookup keys off the request body, so its failure (e.g. an id
+    // that passes isValid but not the query cast) is only surfaced after
+    // those checks, where it always used to happen.
+    const [server, readAdminRole, readRequestUser] = await Promise.all([
+      DiscordServer.findById(serverId),
+      // Deferred too: the old code only ran it for a non-owner, so its
+      // failure must never affect the owner's request.
+      deferFailure(
+        ServerMember.exists({
+          server: serverId,
+          user: user.id,
+          roles: { $in: ["admin", "owner"] },
+        })
+      ),
+      deferFailure(User.findById(requestUserId).select("name email profilePic")),
+    ]);
     if (!server) {
       return c.json({ error: "Server not found" }, 404);
     }
 
     const isOwner = server.owner.toString() === user.id;
-    const isAdmin =
-      !isOwner &&
-      !!(await ServerMember.exists({
-        server: serverId,
-        user: user.id,
-        roles: { $in: ["admin", "owner"] },
-      }));
+    const isAdmin = !isOwner && !!readAdminRole();
 
     if (!isOwner && !isAdmin) {
       return c.json({ error: "Permission denied" }, 403);
     }
 
-    const requestUser = await User.findById(requestUserId).select(
-      "name email profilePic"
-    );
+    const requestUser = readRequestUser();
 
-    await DiscordServer.findOneAndUpdate(
-      { _id: serverId, "joinRequests.user": requestUserId },
-      {
-        $pull: { joinRequests: { user: requestUserId } },
-        $push: { members: { user: requestUserId, roles: ["member"] } },
-      }
-    );
-    await ServerMember.findOneAndUpdate(
-      { server: serverId, user: requestUserId },
-      { $set: { roles: ["member"] } },
-      { upsert: true }
-    );
-
-    await User.findByIdAndUpdate(requestUserId, {
-      $addToSet: { servers: serverId },
-    });
+    // The three membership writes are independent (all three always ran),
+    // so they go out together.
+    await Promise.all([
+      DiscordServer.updateOne(
+        { _id: serverId, "joinRequests.user": requestUserId },
+        {
+          $pull: { joinRequests: { user: requestUserId } },
+          $push: { members: { user: requestUserId, roles: ["member"] } },
+        }
+      ),
+      ServerMember.findOneAndUpdate(
+        { server: serverId, user: requestUserId },
+        { $set: { roles: ["member"] } },
+        { upsert: true }
+      ),
+      User.updateOne(
+        { _id: requestUserId },
+        { $addToSet: { servers: serverId } }
+      ),
+    ]);
 
     // Without this, the approved user's OWN per-viewer cached snapshot of
     // getServerById (see cacheMiddleware.ts) keeps being served back to
@@ -1678,7 +1842,12 @@ export const approveJoinRequest = async (
     // like the request was never approved for up to the cache's TTL.
     await invalidateAfterServerUpdate(serverId);
 
-    const userNotification = await createNotification({
+    const io = c.get("io" as any) as Server | undefined;
+
+    // Neither notification is awaited — the response doesn't include them
+    // (see notifyInBackground). They used to run one after the other, in
+    // front of the response.
+    notifyInBackground(io, {
       recipient: requestUserId,
       sender: user.id,
       type: "join_approved",
@@ -1696,7 +1865,9 @@ export const approveJoinRequest = async (
       server.owner.toString() !== user.id &&
       server.owner.toString() !== requestUserId
     ) {
-      await createNotification({
+      // Create-only, as before (this one was never pushed over the socket).
+      // createNotification swallows its own errors, so it can't reject.
+      void createNotification({
         recipient: server.owner.toString(),
         sender: requestUserId,
         type: "member_joined",
@@ -1711,12 +1882,7 @@ export const approveJoinRequest = async (
       });
     }
 
-    const io = c.get("io" as any) as Server | undefined;
     if (io) {
-      if (userNotification) {
-        sendNotificationViaSocket(io, requestUserId, userNotification);
-      }
-
       io.to(requestUserId).emit("joinRequestApproved", {
         serverId,
         serverName: server.name,
@@ -1772,25 +1938,33 @@ export const rejectJoinRequest = async (
   }
 
   try {
-    const server = await DiscordServer.findById(serverId);
+    // Independent reads, issued together. The admin-role read only matters
+    // when the caller isn't the owner, and nothing is written until the
+    // permission check below passes.
+    const [server, readAdminRole] = await Promise.all([
+      DiscordServer.findById(serverId),
+      // Deferred: the old code only ran it for a non-owner, so its failure
+      // must never affect the owner's request.
+      deferFailure(
+        ServerMember.exists({
+          server: serverId,
+          user: user.id,
+          roles: { $in: ["admin", "owner"] },
+        })
+      ),
+    ]);
     if (!server) {
       return c.json({ error: "Server not found" }, 404);
     }
 
     const isOwner = server.owner.toString() === user.id;
-    const isAdmin =
-      !isOwner &&
-      !!(await ServerMember.exists({
-        server: serverId,
-        user: user.id,
-        roles: { $in: ["admin", "owner"] },
-      }));
+    const isAdmin = !isOwner && !!readAdminRole();
 
     if (!isOwner && !isAdmin) {
       return c.json({ error: "Permission denied" }, 403);
     }
 
-    await DiscordServer.findOneAndUpdate(
+    await DiscordServer.updateOne(
       { _id: serverId, "joinRequests.user": requestUserId },
       {
         $set: { "joinRequests.$.status": "rejected" },
@@ -1800,7 +1974,9 @@ export const rejectJoinRequest = async (
     // without this, the admin who just rejected still sees it pending.
     await invalidateAfterServerUpdate(serverId);
 
-    const notification = await createNotification({
+    const io = c.get("io" as any) as Server | undefined;
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: requestUserId,
       sender: user.id,
       type: "join_rejected",
@@ -1813,11 +1989,7 @@ export const rejectJoinRequest = async (
       },
     });
 
-    const io = c.get("io" as any) as Server | undefined;
     if (io) {
-      if (notification) {
-        sendNotificationViaSocket(io, requestUserId, notification);
-      }
       io.to(requestUserId).emit("joinRequestRejected", {
         serverId,
         serverName: server.name,
@@ -1865,7 +2037,9 @@ export const cancelJoinRequest = async (
     await server.save();
     await invalidateAfterServerUpdate(serverId);
 
-    const notification = await createNotification({
+    const io = c.get("io" as any) as Server | undefined;
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: server.owner.toString(),
       sender: user.id,
       type: "join_request",
@@ -1878,11 +2052,7 @@ export const cancelJoinRequest = async (
       },
     });
 
-    const io = c.get("io" as any) as Server | undefined;
     if (io) {
-      if (notification) {
-        sendNotificationViaSocket(io, server.owner.toString(), notification);
-      }
       io.to(server.owner.toString()).emit("joinRequestCancelled", {
         serverId,
         userId: user.id,

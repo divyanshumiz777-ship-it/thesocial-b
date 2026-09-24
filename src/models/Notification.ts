@@ -113,6 +113,10 @@ const NotificationSchema = new Schema<INotification>(
 );
 
 NotificationSchema.index({ recipient: 1, read: 1, createdAt: -1 });
+// The default (not unread-only) list is { recipient } sorted by createdAt.
+// The index above can't produce that order without a bound on `read`, so
+// every page fetched and sorted ALL of the recipient's notifications.
+NotificationSchema.index({ recipient: 1, createdAt: -1 });
 
 NotificationSchema.index(
   { createdAt: 1 },

@@ -157,13 +157,15 @@ reelRouter.get("/explore/all", async (c: Context) => {
 
     const { Reel } = await import("../models/Reel.ts");
 
-    const allReels = await Reel.find({ isDeleted: false })
-      .sort({ created_at: -1 })
-      .skip(skip)
-      .limit(limit)
-      .populate("creator_id", "name profilePic");
-
-    const total = await Reel.countDocuments({ isDeleted: false });
+    // Independent reads — the count used to wait for the page + populate.
+    const [allReels, total] = await Promise.all([
+      Reel.find({ isDeleted: false })
+        .sort({ created_at: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate("creator_id", "name profilePic"),
+      Reel.countDocuments({ isDeleted: false }),
+    ]);
 
     return c.json(
       {

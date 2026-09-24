@@ -24,6 +24,7 @@ import {
   getCloudinaryResourceType,
 } from "../lib/fileUpload.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
+import { deferFailure } from "../lib/deferFailure.ts";
 
 // Only gates "for-everyone" — see deleteMessage below. "for-me" (hiding a
 // message from your own view only) never affects anyone else, so it stays
@@ -58,12 +59,15 @@ export const searchMessages = async (c: Context) => {
   }
   try {
     const filter = { channel: channelId, $text: { $search: query } };
-    const total = await Message.countDocuments(filter);
-    const messages = await Message.find(filter)
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .lean();
+    // Independent reads, issued together.
+    const [total, messages] = await Promise.all([
+      Message.countDocuments(filter),
+      Message.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
     return c.json({ messages, total, limit, skip }, 200);
   } catch (error) {
     return c.json({ error: "Search failed" }, 500);
@@ -149,8 +153,15 @@ export const createMessage = async (c: Context) => {
     // observe a different outcome than before; only the waiting changed. This
     // sits directly in front of the socket emit, so a round trip saved here is
     // a round trip off how long the RECIPIENT waits to see the message.
-    const [channelForAuth, existingForRetry, membership] = await Promise.all([
-      Channel.findById(channelId).select("server").lean(),
+    //
+    // The sender's own profile is fetched here too, for the same reason: it's
+    // what the new message's `sender` gets populated with below, and it only
+    // needs the token's id (wasted only on a rejected send). It's deferred
+    // (see lib/deferFailure.ts): the old code only read it after the insert,
+    // so its failure must not pre-empt the gates or the idempotent-retry 200.
+    const [channelForAuth, existingForRetry, membership, readSender] = await Promise.all([
+      // `name` is for the mention notifications further down.
+      Channel.findById(channelId).select("server name").lean(),
       // A client retrying a send whose OWN response it never received (a
       // client-side timeout/abort on a request that had actually already
       // succeeded — see dmController.ts's createDm for the identical,
@@ -171,6 +182,7 @@ export const createMessage = async (c: Context) => {
         { server: serverId, user: senderId },
         "banned muted"
       ).lean(),
+      deferFailure(User.findById(senderId).select("name profilePic email")),
     ]);
 
     if (!channelForAuth || channelForAuth.server?.toString() !== serverId) {
@@ -220,17 +232,25 @@ export const createMessage = async (c: Context) => {
       });
     }
 
-    for (const attachmentFile of attachmentFiles) {
-      const arrayBuffer = await attachmentFile.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
+    // Uploaded concurrently rather than one after another; results are still
+    // appended in the order the files were attached. As before, any failed
+    // upload rejects and fails the send.
+    const uploads = await Promise.all(
+      attachmentFiles.map(async (attachmentFile) => {
+        const arrayBuffer = await attachmentFile.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
 
-      const fileType = getFileType(attachmentFile);
+        const fileType = getFileType(attachmentFile);
 
-      const cloudinaryResponse = await uploadOnCloudinary(buffer, {
-        folder: `attachments/${fileType}s`,
-        resource_type: getCloudinaryResourceType(fileType),
-      });
+        const cloudinaryResponse = await uploadOnCloudinary(buffer, {
+          folder: `attachments/${fileType}s`,
+          resource_type: getCloudinaryResourceType(fileType),
+        });
+        return { attachmentFile, fileType, cloudinaryResponse };
+      })
+    );
 
+    for (const { attachmentFile, fileType, cloudinaryResponse } of uploads) {
       if (cloudinaryResponse) {
         attachments.push(cloudinaryResponse.secure_url);
         attachmentsV2.push({
@@ -243,23 +263,51 @@ export const createMessage = async (c: Context) => {
       }
     }
 
+    // The replied-to message only needs the client-supplied id, so it is
+    // read alongside the insert rather than via a populate afterwards. The
+    // prefetch id comes from the same schema cast Message.create applies to
+    // `replyTo` (so e.g. an `{ _id }` body value is prefetched exactly when the
+    // insert stores it as a reference); a value that cast rejects isn't
+    // prefetched, and Message.create rejects it exactly as before.
+    let replyToRef: mongoose.Types.ObjectId | null = null;
+    if (replyToId) {
+      try {
+        replyToRef = Message.schema.path("replyTo").cast(replyToId) ?? null;
+      } catch {
+        replyToRef = null;
+      }
+    }
+
     let newMessage;
+    let readReplyTo;
     try {
-      newMessage = await Message.create({
-        channel: channelId,
-        server: serverId,
-        sender: senderId,
-        content,
-        formattedContent: hasMarkdown(content)
-          ? markdownToHtml(content)
-          : content,
-        plainText: markdownToPlainText(content),
-        mentions,
-        attachments,
-        attachmentsV2,
-        replyTo: replyToId || undefined,
-        ...(clientMessageId ? { clientMessageId } : {}),
-      });
+      // The reply read is deferred so its failure can never mask the
+      // insert's own E11000 (the retry-race path below) — it surfaces after
+      // the insert, as the old post-insert populate's did.
+      [newMessage, readReplyTo] = await Promise.all([
+        Message.create({
+          channel: channelId,
+          server: serverId,
+          sender: senderId,
+          content,
+          formattedContent: hasMarkdown(content)
+            ? markdownToHtml(content)
+            : content,
+          plainText: markdownToPlainText(content),
+          mentions,
+          attachments,
+          attachmentsV2,
+          replyTo: replyToId || undefined,
+          ...(clientMessageId ? { clientMessageId } : {}),
+        }),
+        deferFailure(
+          replyToRef
+            ? Message.findById(replyToRef)
+                .populate("sender", "name profilePic email")
+                
+            : Promise.resolve(undefined)
+        ),
+      ]);
     } catch (err) {
       // Lost a race against a concurrent identical retry (both passed the
       // pre-check above before either had inserted) — the Message model's
@@ -275,16 +323,16 @@ export const createMessage = async (c: Context) => {
       throw err;
     }
 
-    const populatedMessage = await Message.findById(newMessage._id)
-      .populate("sender", "name profilePic email")
-      .populate({
-        path: "replyTo",
-        populate: { path: "sender", select: "name profilePic email" },
-      });
-
-    if (!populatedMessage) {
-      return c.json({ error: "Failed to retrieve the created message" }, 500);
-    }
+    // Populated in memory with the docs fetched above, instead of re-reading
+    // the message just inserted (findById → populate sender/replyTo → nested
+    // replyTo.sender: up to three more round trips, all in front of the
+    // socket emit). Assigning a document of the ref'd model marks the path
+    // populated, so this serializes exactly as the populate did — including
+    // null for a sender or replied-to message that no longer exists.
+    newMessage.set("sender", readSender());
+    const replyToDoc = readReplyTo();
+    if (replyToDoc !== undefined) newMessage.set("replyTo", replyToDoc);
+    const populatedMessage = newMessage;
 
     io.to(channelId).emit("messageCreated", populatedMessage);
     io.to(serverId.toString()).emit("server:new-message", {
@@ -317,8 +365,7 @@ export const createMessage = async (c: Context) => {
     if (mentions.length > 0) {
       void (async () => {
         try {
-          const channelDoc = await Channel.findById(channelId).select("name");
-          const channelName = channelDoc?.name || "channel";
+          const channelName = channelForAuth.name || "channel";
           const senderName =
             (populatedMessage as any)?.sender?.name || "Someone";
           const snippet = String(content || "").slice(0, 140);
@@ -376,15 +423,10 @@ export const createMessage = async (c: Context) => {
     // `senders` is a denormalized "who has ever posted here" set used by
     // unrelated reads; it being a few milliseconds late is unobservable.
     //
-    // invalidateAfterMessage is the more expensive of the two: cache.delPattern
-    // (lib/redis.ts) runs each pattern as a SCAN loop over the ENTIRE Redis
-    // keyspace (MATCH filters SCAN's output, it does not let SCAN skip
-    // non-matching keys), so its cost grows with total cached keys, not with
-    // keys actually deleted — and one of its two patterns, the
-    // `/api/v1/message/get-messages/` one, can never match anything at all,
-    // because app.ts's cache skip-list permanently excludes that route (socket
-    // provides liveness). Running it after the response keeps the eviction
-    // without charging every sender for it.
+    // invalidateAfterMessage evicts this server's cached get-server for every
+    // viewer — not needed for the message itself, but deliberately kept (see
+    // its doc comment in lib/cacheInvalidation.ts). Running it after the
+    // response keeps the eviction without charging every sender for it.
     // .exec() rather than relying on .catch() alone to kick the Query off — a
     // Mongoose Query is lazy, and making execution explicit here means this
     // write can never silently stop happening.
@@ -423,24 +465,27 @@ export const getMessagesByChannelId = async (c: Context) => {
     // and DM calls, but never here — a blocked harasser's messages still
     // rendered verbatim in any channel you both belonged to. Same
     // both-directions convention as getServerById's hiddenUserIds.
-    const [viewerDoc, blockedByOthers] = await Promise.all([
+    //
+    // The block filter is applied in memory after the fetch, so the message
+    // page doesn't depend on the block lookups and all three go out at once
+    // (the page used to wait for them).
+    const [viewerDoc, blockedByOthers, messages] = await Promise.all([
       User.findById(viewer?.id).select("blockedUsers").lean(),
       User.find({ blockedUsers: viewer?.id }, "_id").lean(),
+      Message.find({ channel: channelId, deletedFor: { $ne: viewer?.id } })
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate("sender", "name profilePic email")
+        .populate({
+          path: "replyTo",
+          populate: { path: "sender", select: "name profilePic email" },
+        }),
     ]);
     const hiddenUserIds = new Set<string>([
       ...(viewerDoc?.blockedUsers ?? []).map((u: any) => u.toString()),
       ...blockedByOthers.map((u) => u._id.toString()),
     ]);
-
-    const messages = await Message.find({ channel: channelId, deletedFor: { $ne: viewer?.id } })
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .populate("sender", "name profilePic email")
-      .populate({
-        path: "replyTo",
-        populate: { path: "sender", select: "name profilePic email" },
-      });
 
     const visible = hiddenUserIds.size
       ? messages.filter((m: any) => !hiddenUserIds.has(m.sender?._id?.toString()))
@@ -688,12 +733,30 @@ export const toggleReaction = async (c: Context) => {
     // below, so a forged channelId can no longer authorize against an
     // unrelated server or redirect the reactionUpdated broadcast into an
     // arbitrary room.
-    const channel = await Channel.findById(message.channel).select("server").lean();
+    //
+    // The membership read is started alongside the channel read, keyed on
+    // the message's own stored `server` (validated against its channel when
+    // the message was created). It's only USED if the channel's real server
+    // matches; otherwise it's discarded and re-read against channel.server —
+    // so authorization still derives from the channel, while the common case
+    // saves a serial round trip.
+    const [channel, speculativeMembership] = await Promise.all([
+      Channel.findById(message.channel).select("server").lean(),
+      message.server
+        ? ServerMember.findOne(
+            { server: message.server, user: user.id },
+            "banned muted"
+          ).lean()
+        : Promise.resolve(null),
+    ]);
     if (!channel) return c.json({ error: "Message not found" }, 404);
-    const membership = await ServerMember.findOne(
-      { server: channel.server, user: user.id },
-      "banned muted"
-    ).lean();
+    const membership =
+      message.server && String(message.server) === String(channel.server)
+        ? speculativeMembership
+        : await ServerMember.findOne(
+            { server: channel.server, user: user.id },
+            "banned muted"
+          ).lean();
     if (membership?.banned?.isBanned) {
       return c.json({ error: "You are banned from this server" }, 403);
     }

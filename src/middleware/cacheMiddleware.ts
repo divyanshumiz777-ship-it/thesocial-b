@@ -1,6 +1,7 @@
 import { Context, Next } from "hono";
 import { verify } from "hono/jwt";
 import { cache } from "../lib/redis.ts";
+import { isCacheSkippedUrl } from "../lib/cachePolicy.ts";
 
 const CACHE_TTL = {
   SERVER: 300,
@@ -10,15 +11,6 @@ const CACHE_TTL = {
   CONVERSATION: 120,
   DEFAULT: 60,
 };
-
-const SKIP_CACHE_ROUTES = [
-  "/api/v1/auth",
-  "/api/v1/user/update",
-  "/api/v1/user/settings",
-  "/api/v1/dm/send",
-  "/api/v1/channel/send-message",
-  "/socket.io",
-];
 
 function getCacheTTL(url: string): number {
   if (url.includes("/server/get-server")) return CACHE_TTL.SERVER;
@@ -32,7 +24,7 @@ function getCacheTTL(url: string): number {
 }
 
 function shouldCache(url: string): boolean {
-  return !SKIP_CACHE_ROUTES.some((route) => url.includes(route));
+  return !isCacheSkippedUrl(url);
 }
 
 /**
@@ -101,14 +93,26 @@ const cacheMiddleware = async (c: Context, next: Next) => {
   await next();
 
   try {
-    if (c.res && c.res.status === 200) {
+    // A handler can opt a specific response out of the cache with
+    // `Cache-Control: no-store` — e.g. a degraded fallback that must not be
+    // replayed to the same viewer for the whole TTL.
+    const noStore = /no-store/i.test(c.res?.headers.get("cache-control") || "");
+    if (c.res && c.res.status === 200 && !noStore) {
       const contentType = c.res.headers.get("content-type") || "";
       if (contentType.includes("application/json")) {
         const cloned = c.res.clone();
         const data = await cloned.json();
 
         const ttl = getCacheTTL(url);
-        await cache.set(key, data, ttl);
+        // Not awaited: the response is already computed, and waiting for
+        // Redis to acknowledge the write only added a full round trip to
+        // every cache miss. Ordering is still safe — ioredis sends commands
+        // over one connection in the order they're issued, so an
+        // invalidation this instance runs for a later write executes after
+        // this SET. setIfReady skips the fill while the connection is down,
+        // so a queued SET can't land late after another instance's
+        // invalidation either.
+        void cache.setIfReady(key, data, ttl);
 
         c.header("X-Cache", "MISS");
       }

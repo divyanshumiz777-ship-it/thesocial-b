@@ -43,6 +43,8 @@ process.on("SIGINT", async () => {
   process.exit(0);
 });
 
+const SCAN_COUNT = 1000;
+
 export const cache = {
   async get<T>(key: string): Promise<T | null> {
     try {
@@ -68,6 +70,22 @@ export const cache = {
     }
   },
 
+  /**
+   * Best-effort background cache fill: skipped (resolves false) unless the
+   * connection is ready right now. A fire-and-forget SET issued while ioredis
+   * is reconnecting would sit in its offline queue and could land AFTER
+   * another instance has already invalidated the key for a newer write,
+   * replaying pre-write data for the whole TTL. Skipping just costs a miss.
+   */
+  async setIfReady(
+    key: string,
+    value: any,
+    ttlSeconds: number = 300,
+  ): Promise<boolean> {
+    if (redis.status !== "ready") return false;
+    return cache.set(key, value, ttlSeconds);
+  },
+
   async del(key: string): Promise<boolean> {
     try {
       await redis.del(key);
@@ -78,24 +96,43 @@ export const cache = {
     }
   },
 
+  /**
+   * SCAN's MATCH only filters what each call returns — every call still walks
+   * COUNT slots of the WHOLE keyspace — so a pattern costs
+   * ceil(totalKeys / COUNT) sequential round trips no matter how few keys it
+   * deletes. COUNT is therefore set high (Redis handles a 1000-slot step in
+   * well under a millisecond), and DELs are issued without awaiting them in
+   * the loop: they go out on the same connection just ahead of the next SCAN
+   * rather than each costing a round trip of their own.
+   */
   async delPattern(pattern: string): Promise<number> {
     try {
       let total = 0;
       let cursor = "0";
+      let delError: unknown = null;
+      const deletions: Promise<unknown>[] = [];
       do {
         const [nextCursor, keys] = await redis.scan(
           cursor,
           "MATCH",
           pattern,
           "COUNT",
-          100,
+          SCAN_COUNT,
         );
         cursor = nextCursor;
         if (keys.length) {
-          await redis.del(...keys);
+          // .catch attached immediately so a failed DEL can't surface as an
+          // unhandled rejection while the loop is still awaiting a SCAN.
+          deletions.push(
+            redis.del(...keys).catch((err) => {
+              delError = err;
+            }),
+          );
           total += keys.length;
         }
       } while (cursor !== "0");
+      await Promise.all(deletions);
+      if (delError) throw delError;
       return total;
     } catch (error) {
       console.error(`Redis DEL pattern error for ${pattern}:`, error);

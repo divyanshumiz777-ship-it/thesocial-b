@@ -19,49 +19,11 @@ export function redactParticipant(p: any) {
 }
 
 /**
- * Shapes a single populated Conversation doc into the same wire format
- * getUserConversations returns, from one user's viewpoint (per-user
- * deletedAt cutoff, unread count, last visible message). Only used for
- * single-conversation responses (e.g. find-or-restore) — the sidebar list
- * keeps its own batched queries to avoid N+1s across many conversations.
+ * Unread = messages from the other participant after the later of {last
+ * read, delete cutoff}, excluding messages deleted for everyone or for this
+ * user.
  */
-export async function formatSingleConversationForUser(
-  conv: any,
-  userId: string
-) {
-  const convId = conv._id;
-  const deletedAt = conv.deletedAt?.get(userId.toString());
-
-  const lastMsgQuery: Record<string, unknown> = {
-    conversationId: convId,
-    deletedFor: { $ne: userId },
-  };
-  if (deletedAt) lastMsgQuery.createdAt = { $gt: deletedAt };
-
-  const lastMsgDoc = await Message.findOne(lastMsgQuery)
-    .sort({ createdAt: -1 })
-    .select("content sender createdAt edited attachmentsV2")
-    .populate({ path: "sender", select: "name" })
-    .lean<{
-      _id: unknown;
-      content: string;
-      sender: { _id: unknown; name: string } | unknown;
-      createdAt: Date;
-      edited?: boolean;
-      attachmentsV2?: unknown[];
-    }>();
-
-  const lastMessage = lastMsgDoc
-    ? {
-        _id: lastMsgDoc._id,
-        content: lastMsgDoc.content,
-        sender: lastMsgDoc.sender,
-        createdAt: lastMsgDoc.createdAt,
-        edited: lastMsgDoc.edited || false,
-        attachmentsV2: lastMsgDoc.attachmentsV2 || [],
-      }
-    : null;
-
+async function countUnread(convId: unknown, userId: string, deletedAt?: Date) {
   const readStatus = await ConversationReadStatus.findOne({
     user: userId,
     conversation: convId,
@@ -81,7 +43,57 @@ export async function formatSingleConversationForUser(
   };
   if (unreadCutoff) unreadQuery.createdAt = { $gt: unreadCutoff };
 
-  const unreadCount = await Message.countDocuments(unreadQuery);
+  return Message.countDocuments(unreadQuery);
+}
+
+/**
+ * Shapes a single populated Conversation doc into the same wire format
+ * getUserConversations returns, from one user's viewpoint (per-user
+ * deletedAt cutoff, unread count, last visible message). Only used for
+ * single-conversation responses (e.g. find-or-restore) — the sidebar list
+ * keeps its own batched queries to avoid N+1s across many conversations.
+ */
+export async function formatSingleConversationForUser(
+  conv: any,
+  userId: string
+) {
+  const convId = conv._id;
+  const deletedAt = conv.deletedAt?.get(userId.toString());
+
+  const lastMsgQuery: Record<string, unknown> = {
+    conversationId: convId,
+    deletedFor: { $ne: userId },
+  };
+  if (deletedAt) lastMsgQuery.createdAt = { $gt: deletedAt };
+
+  // The latest message and the read-status → unread-count chain don't depend
+  // on each other, so they run concurrently (2 round trips instead of 4).
+  const [lastMsgDoc, unreadCount] = await Promise.all([
+    Message.findOne(lastMsgQuery)
+      .sort({ createdAt: -1 })
+      .select("content sender createdAt edited attachmentsV2")
+      .populate({ path: "sender", select: "name" })
+      .lean<{
+        _id: unknown;
+        content: string;
+        sender: { _id: unknown; name: string } | unknown;
+        createdAt: Date;
+        edited?: boolean;
+        attachmentsV2?: unknown[];
+      }>(),
+    countUnread(convId, userId, deletedAt),
+  ]);
+
+  const lastMessage = lastMsgDoc
+    ? {
+        _id: lastMsgDoc._id,
+        content: lastMsgDoc.content,
+        sender: lastMsgDoc.sender,
+        createdAt: lastMsgDoc.createdAt,
+        edited: lastMsgDoc.edited || false,
+        attachmentsV2: lastMsgDoc.attachmentsV2 || [],
+      }
+    : null;
 
   const redactedParticipants = (conv.participants as any[]).map(
     redactParticipant

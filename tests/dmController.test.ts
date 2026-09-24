@@ -123,6 +123,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   (User.findById as any).mockImplementation((id: string) => selectResolves(USERS[id] ?? null));
   (Message.findOne as any).mockReturnValue(chainable(null));
+  // getDm fetches its no-cutoff page alongside the conversation read, so
+  // even its 404/403 paths issue a Message.find.
+  (Message.find as any).mockReturnValue(chainable([]));
   (Message.countDocuments as any).mockResolvedValue(0);
   (ConversationReadStatus.findOne as any).mockReturnValue(selectResolves(null));
 });
@@ -312,6 +315,33 @@ describe("getDm", () => {
     expect(Message.find).toHaveBeenCalledWith(
       expect.objectContaining({ createdAt: { $gt: cutoff } })
     );
+  });
+
+  it("never returns the speculative page to a non-participant", async () => {
+    (Conversation.findById as any).mockReturnValue(
+      selectResolves({ _id: CONV_ID, participants: [FRIEND, STRANGER], deletedAt: new Map() })
+    );
+    (Message.find as any).mockReturnValue(chainable([{ _id: "secret", createdAt: new Date() }]));
+    const { c, calls } = mockContext({ params: { conversationId: CONV_ID } });
+    await getDm(c);
+    expect(calls[0].status).toBe(403);
+    expect(calls[0].body).not.toHaveProperty("messages");
+  });
+
+  it("with a delete cutoff, discards the speculative page and serves the cutoff query's page", async () => {
+    const cutoff = new Date("2026-01-01T00:00:00Z");
+    (Conversation.findById as any).mockReturnValue(
+      selectResolves({ _id: CONV_ID, participants: [ME, FRIEND], deletedAt: new Map([[ME, cutoff]]) })
+    );
+    const beforeCutoff = { _id: "old", createdAt: new Date("2025-06-01T00:00:00Z") };
+    const afterCutoff = { _id: "new", createdAt: new Date("2026-02-01T00:00:00Z") };
+    (Message.find as any).mockImplementation((query: any) =>
+      chainable(query.createdAt ? [afterCutoff] : [afterCutoff, beforeCutoff])
+    );
+    const { c, calls } = mockContext({ params: { conversationId: CONV_ID } });
+    await getDm(c);
+    expect(calls[0].status).toBe(200);
+    expect(calls[0].body.messages.map((m: any) => m._id)).toEqual(["new"]);
   });
 
   it("computes hasMore and nextCursor from a limit+1 fetch", async () => {

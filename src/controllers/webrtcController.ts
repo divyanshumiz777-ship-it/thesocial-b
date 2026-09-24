@@ -17,6 +17,16 @@ const CLOUDFLARE_TURN_TTL_SECONDS = 86_400; // 24h — comfortably covers any si
 // being indistinguishable from a dead backend.
 const CLOUDFLARE_FETCH_TIMEOUT_MS = 6_000;
 
+// The empty list is a degraded answer ("no TURN right now"), not a result:
+// marked no-store so the response cache (cacheMiddleware) never replays it.
+// Cached, a single transient Cloudflare failure made every call that user
+// started for the next 60s STUN-only — calls that connect but carry no
+// media across restrictive NATs.
+const noTurn = (c: Context) => {
+  c.header("Cache-Control", "no-store");
+  return c.json({ iceServers: [] });
+};
+
 export const getTurnCredentials = async (c: Context) => {
   const keyId = process.env.CLOUDFLARE_TURN_KEY_ID;
   const apiToken = process.env.CLOUDFLARE_TURN_API_TOKEN;
@@ -24,7 +34,7 @@ export const getTurnCredentials = async (c: Context) => {
   if (!keyId || !apiToken) {
     // No TURN configured — client falls back to its own STUN-only default
     // rather than erroring the whole call setup.
-    return c.json({ iceServers: [] });
+    return noTurn(c);
   }
 
   try {
@@ -42,13 +52,14 @@ export const getTurnCredentials = async (c: Context) => {
     );
     if (!res.ok) {
       console.error(`getTurnCredentials: Cloudflare returned ${res.status}`, await res.text());
-      return c.json({ iceServers: [] });
+      return noTurn(c);
     }
     const data = await res.json();
     console.log(`getTurnCredentials: fetched ${data.iceServers?.length ?? 0} ICE server entries from Cloudflare`);
-    return c.json({ iceServers: data.iceServers ?? [] });
+    const iceServers = data.iceServers ?? [];
+    return iceServers.length ? c.json({ iceServers }) : noTurn(c);
   } catch (err) {
     console.error("getTurnCredentials: request to Cloudflare failed:", err);
-    return c.json({ iceServers: [] });
+    return noTurn(c);
   }
 };

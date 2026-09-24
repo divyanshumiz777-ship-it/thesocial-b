@@ -73,6 +73,8 @@ vi.mock("../src/models/DiscordServer.ts", () => ({
     findOne: vi.fn().mockImplementation(() => ({
       lean: vi.fn().mockResolvedValue({ owner: "test-user-id" }),
     })),
+    // permissionHelper.checkPermission uses exists() (it only needs a yes/no).
+    exists: vi.fn().mockResolvedValue({ _id: "6a465231c117705c1c2367ff" }),
   },
 }));
 

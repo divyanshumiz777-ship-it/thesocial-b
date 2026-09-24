@@ -1,4 +1,5 @@
 import { cache } from "./redis.ts";
+import { canMatchCachedKey } from "./cachePolicy.ts";
 
 export class CacheInvalidator {
   static async invalidateServer(serverId: string) {
@@ -79,22 +80,48 @@ export class CacheInvalidator {
   }
 }
 
+/**
+ * Patterns that can never match a stored key (their route is on the cache
+ * skip list — see canMatchCachedKey) are dropped rather than scanned: each
+ * one is a full-keyspace SCAN that is guaranteed to delete nothing. The rest
+ * run concurrently — each is an independent SCAN loop, so running them one
+ * after another only multiplied the round trips every write waited on.
+ */
 async function sumDeleted(patterns: string[]): Promise<number> {
-  let total = 0;
-  for (const p of patterns) {
-    total += await cache.delPattern(p);
-  }
-  return total;
+  const live = patterns.filter(canMatchCachedKey);
+  if (live.length === 0) return 0;
+  const counts = await Promise.all(live.map((p) => cache.delPattern(p)));
+  return counts.reduce((sum, n) => sum + n, 0);
 }
 
 // ── Convenience helpers (called from controllers after mutations) ─────────────
 
+/**
+ * The message-list pattern is skip-listed (the socket provides liveness), so
+ * canMatchCachedKey drops it; the patterns that actually run come from
+ * invalidateChannel, and all run concurrently.
+ *
+ * Known trade-off, kept deliberately: nothing a message changes is read from
+ * get-server (the only field a send touches there is the channel's
+ * denormalized `senders` set, which no client reads), so evicting every
+ * viewer's get-server here is not needed for message data itself. But it
+ * currently also refreshes get-server after writes that never invalidate it
+ * themselves — e.g. profile name/avatar edits and block/unblock (both change
+ * the member list get-server serves). Dropping this eviction would turn
+ * "stale until the next message in that server" into "stale for the full
+ * TTL" for those, so it stays until every get-server-affecting write
+ * invalidates on its own.
+ */
 export async function invalidateAfterMessage(
   channelId: string,
   serverId?: string,
 ) {
-  await CacheInvalidator.invalidateMessages(channelId);
-  if (serverId) await CacheInvalidator.invalidateChannel(channelId, serverId);
+  await Promise.all([
+    CacheInvalidator.invalidateMessages(channelId),
+    serverId
+      ? CacheInvalidator.invalidateChannel(channelId, serverId)
+      : Promise.resolve(0),
+  ]);
 }
 
 export async function invalidateAfterDM(

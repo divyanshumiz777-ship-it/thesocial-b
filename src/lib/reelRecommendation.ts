@@ -48,37 +48,49 @@ export const getPersonalizedFeed = async (
   try {
     const userObjId = Types.ObjectId.createFromHexString(userId);
 
-    const userInteractions = await UserReelInteraction.find({
-      user_id: userObjId,
-    })
-      .sort({ created_at: -1 })
-      .limit(50);
-
     const tagFrequency: Record<string, number> = {};
     const audioIds = new Set<string>();
 
-    // Real followed-creator signal (was previously derived from a boolean
-    // per-reel interaction flag and pushed the wrong id — reel_id instead of
-    // the creator's user id — into this set, so it never actually matched
-    // anything). Follow.ts now gives us the real graph.
-    const followedCreatorIds = await Follow.find({
-      follower: userObjId,
-      status: "accepted",
-    }).distinct("followee");
+    // Stage 1 — the user's signals. The interactions → liked-reels chain and
+    // the follow graph are independent, so they run concurrently (these, and
+    // the three feed queries below, used to be nine strictly sequential
+    // queries). Internal-only reads: lean, with just the fields used.
+    const [{ userInteractions, likedReels }, followedCreatorIds] =
+      await Promise.all([
+        (async () => {
+          const interactions = await UserReelInteraction.find({
+            user_id: userObjId,
+          })
+            .sort({ created_at: -1 })
+            .limit(50)
+            .select("reel_id liked commented")
+            .lean();
+          const engagedIds = interactions
+            .filter((i: any) => i.liked || i.commented)
+            .map((i: any) => i.reel_id);
+          // An empty $in can only return nothing — skip the round trip.
+          const liked = engagedIds.length
+            ? await Reel.find({ _id: { $in: engagedIds } })
+                .select("tags audio_id creator_id")
+                .lean()
+            : [];
+          return { userInteractions: interactions, likedReels: liked };
+        })(),
+        // Real followed-creator signal (was previously derived from a boolean
+        // per-reel interaction flag and pushed the wrong id — reel_id instead
+        // of the creator's user id — into this set, so it never actually
+        // matched anything). Follow.ts now gives us the real graph.
+        Follow.find({
+          follower: userObjId,
+          status: "accepted",
+        }).distinct("followee"),
+      ]);
     const creatorIds = new Set<string>(
       followedCreatorIds.map((id) => id.toString()),
     );
 
-    const likedReels = await Reel.find({
-      _id: {
-        $in: userInteractions
-          .filter((i: any) => i.liked || i.commented)
-          .map((i: any) => i.reel_id),
-      },
-    });
-
     likedReels.forEach((reel: any) => {
-      reel.tags.forEach((tag: string) => {
+      (reel.tags ?? []).forEach((tag: string) => {
         tagFrequency[tag] = (tagFrequency[tag] ?? 0) + 1;
       });
       if (reel.audio_id) {
@@ -98,61 +110,92 @@ export const getPersonalizedFeed = async (
     const trendingCount = Math.floor((limit * 30) / 100);
     const randomCount = limit - personalizedCount - trendingCount;
 
-    const personalizedReels = await Reel.find({
-      $or: [
-        { tags: { $in: topTags } },
-        {
-          creator_id: {
-            $in: Array.from(creatorIds).map((id) =>
-              Types.ObjectId.createFromHexString(id),
-            ),
-          },
-        },
-        { audio_id: { $in: Array.from(audioIds) } },
-      ],
-      isDeleted: false,
-      _id: {
-        $nin: userInteractions.map((i: any) => i.reel_id),
-      },
-    })
-      .sort({ created_at: -1 })
-      .limit(personalizedCount)
-      .populate("creator_id", "name profilePic");
-
     const now = new Date();
     const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const interactedIds = userInteractions.map((i: any) => i.reel_id);
 
-    const trendingReels = await Reel.find({
-      isDeleted: false,
-      created_at: { $gte: twentyFourHoursAgo },
-      _id: {
-        $nin: [
-          ...personalizedReels.map((r) => r._id),
-          ...userInteractions.map((i: any) => i.reel_id),
+    const personalizedQuery = () =>
+      Reel.find({
+        $or: [
+          { tags: { $in: topTags } },
+          {
+            creator_id: {
+              $in: Array.from(creatorIds).map((id) =>
+                Types.ObjectId.createFromHexString(id),
+              ),
+            },
+          },
+          { audio_id: { $in: Array.from(audioIds) } },
         ],
-      },
-    })
-      .sort({ viewCount: -1, shareCount: -1 })
-      .limit(trendingCount)
-      .populate("creator_id", "name profilePic");
+        isDeleted: false,
+        _id: { $nin: interactedIds },
+      })
+        .sort({ created_at: -1 })
+        .limit(personalizedCount);
+    const trendingQuery = (exclude: unknown[], overfetch: number) =>
+      Reel.find({
+        isDeleted: false,
+        created_at: { $gte: twentyFourHoursAgo },
+        _id: { $nin: [...exclude, ...interactedIds] },
+      })
+        .sort({ viewCount: -1, shareCount: -1 })
+        .limit(trendingCount + overfetch);
+    const randomQuery = (exclude: unknown[], overfetch: number) =>
+      Reel.find({
+        isDeleted: false,
+        _id: { $nin: [...exclude, ...interactedIds] },
+      })
+        .sort({ created_at: -1 })
+        .limit(randomCount + overfetch);
 
-    const randomReels = await Reel.find({
-      isDeleted: false,
-      _id: {
-        $nin: [
-          ...personalizedReels.map((r) => r._id),
-          ...trendingReels.map((r) => r._id),
-          ...userInteractions.map((i: any) => i.reel_id),
-        ],
-      },
-    })
-      .sort({ created_at: -1 })
-      .limit(randomCount)
-      .populate("creator_id", "name profilePic");
+    let personalizedReels;
+    let trendingReels;
+    let randomReels;
+    if (personalizedCount > 0 && trendingCount > 0 && randomCount > 0) {
+      // Stage 2 — the three sections, concurrently. Each excludes the
+      // sections before it, which used to force them to run one after
+      // another. Now each excludes only the interacted reels and over-fetches
+      // by the most the earlier sections could remove (trending by P, random
+      // by P + T), so dropping earlier sections' ids in memory yields exactly
+      // the reels the sequential queries returned, in the same order.
+      const [personalized, trendingCandidates, randomCandidates] =
+        await Promise.all([
+          personalizedQuery(),
+          trendingQuery([], personalizedCount),
+          randomQuery([], personalizedCount + trendingCount),
+        ]);
+      const taken = new Set(personalized.map((r) => r._id.toString()));
+      personalizedReels = personalized;
+      trendingReels = trendingCandidates
+        .filter((r) => !taken.has(r._id.toString()))
+        .slice(0, trendingCount);
+      for (const r of trendingReels) taken.add(r._id.toString());
+      randomReels = randomCandidates
+        .filter((r) => !taken.has(r._id.toString()))
+        .slice(0, randomCount);
+    } else {
+      // A section count of 0 (limit < 4) makes that query's limit(0) —
+      // i.e. unlimited — so the over-fetch bound above wouldn't hold. Keep
+      // the original sequential shape for these degenerate sizes (no client
+      // requests them; both use limit=20).
+      personalizedReels = await personalizedQuery();
+      trendingReels = await trendingQuery(
+        personalizedReels.map((r) => r._id),
+        0,
+      );
+      randomReels = await randomQuery(
+        [...personalizedReels, ...trendingReels].map((r) => r._id),
+        0,
+      );
+    }
 
     const feedReels = [...personalizedReels, ...trendingReels, ...randomReels];
+    // One populate for the whole feed instead of one per section.
+    await Reel.populate(feedReels, { path: "creator_id", select: "name profilePic" });
 
-    await cache.set(cacheKey, feedReels, 300); // 5-min TTL
+    // Not awaited: filling the cache doesn't need to hold up the response.
+    // (cache.set never rejects, and serializes the value synchronously.)
+    void cache.set(cacheKey, feedReels, 300); // 5-min TTL
     return feedReels;
   } catch (error) {
     console.error("Error getting personalized feed:", error);

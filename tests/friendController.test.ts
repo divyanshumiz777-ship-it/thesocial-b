@@ -29,10 +29,25 @@ vi.mock("../src/controllers/followController.ts", () => ({
 vi.mock("../src/lib/serverPrivacy.ts", () => ({
   isFriendRequestBlocked: vi.fn().mockResolvedValue(false),
 }));
-vi.mock("../src/controllers/notificationController.ts", () => ({
-  createNotification: vi.fn().mockResolvedValue({ _id: "notif1" }),
-  sendNotificationViaSocket: vi.fn(),
-}));
+vi.mock("../src/controllers/notificationController.ts", () => {
+  const createNotification = vi.fn().mockResolvedValue({ _id: "notif1" });
+  const sendNotificationViaSocket = vi.fn();
+  return {
+    createNotification,
+    sendNotificationViaSocket,
+    // Mirrors the real helper (covered in notificationController.test.ts):
+    // create the notification, then push it to the recipient's room —
+    // without the caller awaiting either.
+    notifyInBackground: vi.fn((io: any, data: any) => {
+      void createNotification(data).then((n: any) => {
+        if (n) sendNotificationViaSocket(io, data.recipient, n);
+      });
+    }),
+  };
+});
+
+// Background notification delivery settles after the handler returns.
+const flushBackgroundWork = () => new Promise((resolve) => setImmediate(resolve));
 
 const emit = vi.fn();
 vi.mock("../src/config/socket.ts", () => ({
@@ -89,6 +104,7 @@ describe("sendFriendRequest — push notification delivery", () => {
       body: { receiverId: RECEIVER_ID },
     });
     await sendFriendRequest(c);
+    await flushBackgroundWork();
 
     expect(calls[0].status).toBe(201);
     expect(createNotification).toHaveBeenCalledWith(
@@ -139,6 +155,7 @@ describe("acceptFriendRequest — push notification delivery", () => {
       params: { requestId: REQUEST_ID },
     });
     await acceptFriendRequest(c);
+    await flushBackgroundWork();
 
     expect(calls[0].status).toBe(200);
     expect(createNotification).toHaveBeenCalledWith(

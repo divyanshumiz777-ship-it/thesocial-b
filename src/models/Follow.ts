@@ -37,6 +37,13 @@ const FollowSchema = new Schema<IFollow>(
 FollowSchema.index({ follower: 1, followee: 1 }, { unique: true });
 FollowSchema.index({ followee: 1, status: 1 });
 FollowSchema.index({ follower: 1, status: 1 });
+// Followers/following lists paginate { followee|follower, status } by
+// _id desc; without _id in the index every page read all of the profile's
+// accepted edges and sorted them in memory. (These make the two indexes
+// above redundant prefixes — kept for now; drop them once $indexStats on
+// the live cluster confirms nothing else prefers them.)
+FollowSchema.index({ followee: 1, status: 1, _id: -1 });
+FollowSchema.index({ follower: 1, status: 1, _id: -1 });
 
 const Follow = mongoose.model<IFollow>("Follow", FollowSchema);
 

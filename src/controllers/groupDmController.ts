@@ -12,6 +12,7 @@ import CacheInvalidator from "../lib/cacheInvalidation.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
 import { createNotification, sendNotificationViaSocket } from "./notificationController.ts";
 import { getActiveGroupCall } from "../lib/groupCallService.ts";
+import { deferFailure } from "../lib/deferFailure.ts";
 
 const groupDmController = new Hono();
 
@@ -324,20 +325,38 @@ export const addMembers = async (c: Context) => {
       // The system-message pill above only shows once the new member
       // actually opens the group — this is what tells them right away, the
       // same way a server's join-request/invite events already notify.
-      const actor = await User.findById(userId).select("name");
+      //
+      // Not awaited — the response doesn't include any of it. Sent in small
+      // concurrent batches rather than all at once: a single add can bring in
+      // up to MAX_GROUP_PARTICIPANTS members, and each notification is
+      // several queries, which in one burst would queue every other request
+      // on this instance behind them in the 50-connection pool.
       const io = getIoInstance();
-      for (const addedUser of addedUsers) {
-        const notification = await createNotification({
-          recipient: addedUser._id.toString(),
-          sender: userId,
-          type: "member_joined",
-          title: "Added to a group",
-          message: `${actor?.name || "Someone"} added you to "${group.name || "a group"}"`,
-          actionUrl: `/community/me?group=${groupId}`,
-          metadata: { groupId },
-        });
-        if (notification) sendNotificationViaSocket(io, addedUser._id.toString(), notification);
-      }
+      void (async () => {
+        try {
+          const actor = await User.findById(userId).select("name");
+          const NOTIFY_BATCH = 10;
+          for (let i = 0; i < addedUsers.length; i += NOTIFY_BATCH) {
+            await Promise.all(
+              addedUsers.slice(i, i + NOTIFY_BATCH).map(async (addedUser: any) => {
+                const recipient = addedUser._id.toString();
+                const notification = await createNotification({
+                  recipient,
+                  sender: userId,
+                  type: "member_joined",
+                  title: "Added to a group",
+                  message: `${actor?.name || "Someone"} added you to "${group.name || "a group"}"`,
+                  actionUrl: `/community/me?group=${groupId}`,
+                  metadata: { groupId },
+                });
+                if (notification) sendNotificationViaSocket(io, recipient, notification);
+              })
+            );
+          }
+        } catch (err) {
+          console.error("Failed to create group-add notifications:", err);
+        }
+      })();
     } catch (err) {
       console.error("Failed to create group system message/notification:", err);
     }
@@ -905,20 +924,24 @@ export const getGroup = async (c: Context) => {
     }
 
     if (source === "group" || source === "migrated") {
-      await group.populate(
-        "participants",
-        "name email profilePic status lastSeen"
-      );
-      await group.populate("owner", "name email profilePic");
-      // Excludes messages this user has "for-me" deleted from their own
-      // view — same filter getGroupMessages applies; without it this
-      // embedded preview would leak a hidden message's content back to the
-      // very user who hid it.
-      const messages = await Message.find({ groupId: group._id, deletedFor: { $ne: userId } })
-        .sort({ createdAt: -1 })
-        .limit(50)
-        .populate("sender", "name email profilePic")
-        .lean();
+      // Both populates (one call — Mongoose runs the paths concurrently) and
+      // the message preview are independent once membership is confirmed, so
+      // they go out together instead of as three sequential steps.
+      const [, messages] = await Promise.all([
+        group.populate([
+          { path: "participants", select: "name email profilePic status lastSeen" },
+          { path: "owner", select: "name email profilePic" },
+        ]),
+        // Excludes messages this user has "for-me" deleted from their own
+        // view — same filter getGroupMessages applies; without it this
+        // embedded preview would leak a hidden message's content back to the
+        // very user who hid it.
+        Message.find({ groupId: group._id, deletedFor: { $ne: userId } })
+          .sort({ createdAt: -1 })
+          .limit(50)
+          .populate("sender", "name email profilePic")
+          .lean(),
+      ]);
       return c.json({ success: true, group: { ...group.toObject(), messages } });
     }
 
@@ -975,28 +998,37 @@ export const sendMessage = async (c: Context) => {
 
       const raw = body.attachments;
       const files = Array.isArray(raw) ? raw : raw ? [raw] : [];
-      for (const f of files) {
-        if (!(f instanceof File)) continue;
-        try {
-          const buffer = Buffer.from(await f.arrayBuffer());
-          const attachmentType = inferAttachmentType(f.type);
-          const uploadResult = await uploadOnCloudinary(buffer, {
-            folder: "group-messages",
-            resource_type: getCloudinaryResourceType(attachmentType),
-          });
-          const url = uploadResult?.secure_url || uploadResult?.url;
-          if (url) {
-            attachmentsV2.push({
-              url,
-              type: attachmentType,
-              fileName: f.name,
-              fileSize: f.size,
-              mimeType: f.type,
+      // Uploaded concurrently rather than one after another; results keep
+      // the order the files were attached, and a failed upload is still
+      // logged and skipped without failing the send.
+      const uploaded = await Promise.all(
+        files.map(async (f) => {
+          if (!(f instanceof File)) return null;
+          try {
+            const buffer = Buffer.from(await f.arrayBuffer());
+            const attachmentType = inferAttachmentType(f.type);
+            const uploadResult = await uploadOnCloudinary(buffer, {
+              folder: "group-messages",
+              resource_type: getCloudinaryResourceType(attachmentType),
             });
+            const url = uploadResult?.secure_url || uploadResult?.url;
+            return url
+              ? {
+                  url,
+                  type: attachmentType,
+                  fileName: f.name,
+                  fileSize: f.size,
+                  mimeType: f.type,
+                }
+              : null;
+          } catch (error) {
+            console.error("Error uploading group attachment:", error);
+            return null;
           }
-        } catch (error) {
-          console.error("Error uploading group attachment:", error);
-        }
+        })
+      );
+      for (const attachment of uploaded) {
+        if (attachment) attachmentsV2.push(attachment);
       }
     } else {
       // JSON (plain text, gifs/stickers, or pre-uploaded attachment metadata).
@@ -1025,7 +1057,45 @@ export const sendMessage = async (c: Context) => {
       return c.json({ error: "Invalid group ID" }, 400);
     }
 
-    const group = await Group.findById(groupId);
+    // Built once, with the same construction the insert has always used,
+    // so the prefetch below reads exactly the message the new one will
+    // reference (a raw value can pass isValid yet be rejected by a query
+    // cast — e.g. a JSON number).
+    const replyToId =
+      replyTo && mongoose.Types.ObjectId.isValid(replyTo)
+        ? new mongoose.Types.ObjectId(replyTo)
+        : null;
+
+    // Every read the send needs is independent of the others — the
+    // membership read, the idempotency pre-check, and the two docs the new
+    // message gets populated with (the sender is the requester; the
+    // replied-to message's id is known up front) — so they're issued together
+    // instead of as a serial chain around the insert. The gates below still
+    // run in their original order. The other three are deferred (see
+    // lib/deferFailure.ts) — each surfaces its result, or its failure, only
+    // where the old code ran it: the pre-check after the membership/disabled
+    // gates (clientMessageId is raw client input, so its cast can fail), the
+    // populate docs after the save.
+    const [group, readExisting, readSender, readReplyTo] = await Promise.all([
+      Group.findById(groupId),
+      // A client retrying a send whose OWN response it never received (a
+      // client-side timeout/abort on a request that had actually already
+      // succeeded server-side) would otherwise post the same message twice —
+      // mirrors dmController.ts's createDm pre-check exactly, keyed on groupId.
+      deferFailure(
+        clientMessageId
+          ? findByClientMessageId(groupId, userId, clientMessageId)
+          : Promise.resolve(null)
+      ),
+      deferFailure(User.findById(userId).select("name email profilePic")),
+      deferFailure(
+        replyToId
+          ? Message.findById(replyToId)
+              .populate("sender", "name profilePic email")
+              
+          : Promise.resolve(undefined)
+      ),
+    ]);
     if (!group) return c.json({ error: "Group not found" }, 404);
 
     const isParticipant = group.participants.some(
@@ -1039,14 +1109,8 @@ export const sendMessage = async (c: Context) => {
       return c.json({ error: "This group is disabled" }, 403);
     }
 
-    // A client retrying a send whose OWN response it never received (a
-    // client-side timeout/abort on a request that had actually already
-    // succeeded server-side) would otherwise post the same message twice —
-    // mirrors dmController.ts's createDm pre-check exactly, keyed on groupId.
-    if (clientMessageId) {
-      const existing = await findByClientMessageId(groupId, userId, clientMessageId);
-      if (existing) return c.json({ success: true, message: existing.toObject() }, 200);
-    }
+    const existing = readExisting();
+    if (existing) return c.json({ success: true, message: existing.toObject() }, 200);
 
     let message;
     try {
@@ -1056,10 +1120,7 @@ export const sendMessage = async (c: Context) => {
         attachmentsV2,
         groupId: new mongoose.Types.ObjectId(groupId),
         createdAt: new Date(),
-        replyTo:
-          replyTo && mongoose.Types.ObjectId.isValid(replyTo)
-            ? new mongoose.Types.ObjectId(replyTo)
-            : undefined,
+        replyTo: replyToId ?? undefined,
         ...(clientMessageId ? { clientMessageId } : {}),
       });
 
@@ -1087,19 +1148,13 @@ export const sendMessage = async (c: Context) => {
       throw err;
     }
 
-    // ONE populate call, not two. `message` is an already-saved document here,
-    // so each `await message.populate(...)` executes its own query the moment
-    // it's called — two calls meant two sequential round trips on every single
-    // send. Passing both paths to a single call resolves them together.
-    // (Unlike dmController/messageController, which populate a Query that
-    // hasn't executed yet — chaining .populate() there is already one query.)
-    await message.populate([
-      { path: "sender", select: "name email profilePic" },
-      {
-        path: "replyTo",
-        populate: { path: "sender", select: "name profilePic email" },
-      },
-    ]);
+    // Populated in memory with the docs read up front, instead of a populate
+    // after the save (one more round trip, two for a reply's nested sender).
+    // Assigning a document of the ref'd model marks the path populated, so
+    // toObject() yields exactly what that populate did — including null for
+    // a sender or replied-to message that no longer exists.
+    message.set("sender", readSender());
+    if (replyToId) message.set("replyTo", readReplyTo());
 
     const io = getIoInstance();
     io.to(groupId).emit("groupMessage", {
@@ -1196,17 +1251,24 @@ const editGroupMessage = async (c: Context) => {
       return c.json({ error: "Message content cannot be empty" }, 400);
     }
 
-    const group = await Group.findById(groupId);
+    // Both reads key off route params, so they're issued together; the
+    // checks still run in their original order before anything is written,
+    // and a failed message read (e.g. a malformed id) only surfaces after
+    // them. Only the membership fields are read from the group.
+    const [group, readMessage] = await Promise.all([
+      Group.findById(groupId).select("participants owner").lean(),
+      deferFailure(Message.findById(messageId)),
+    ]);
     if (!group) return c.json({ error: "Group not found" }, 404);
 
-    const isParticipant = group.participants.some(
+    const isParticipant = (group.participants ?? []).some(
       (p: any) => p.toString() === userId
     );
     if (!isParticipant && group.owner?.toString() !== userId) {
       return c.json({ error: "Not a member of this group" }, 403);
     }
 
-    const message = await Message.findById(messageId);
+    const message = readMessage();
     if (!message) return c.json({ error: "Message not found" }, 404);
     // groupId/messageId are independent route params — without this, editing
     // your OWN message id would succeed even if that message actually lives
@@ -1224,11 +1286,15 @@ const editGroupMessage = async (c: Context) => {
     message.edited = true;
     await message.save();
 
-    await message.populate("sender", "name email profilePic");
-    await message.populate({
-      path: "replyTo",
-      populate: { path: "sender", select: "name profilePic email" },
-    });
+    // One populate call: on a saved document each `await doc.populate()`
+    // runs its own query, so two calls were two sequential round trips.
+    await message.populate([
+      { path: "sender", select: "name email profilePic" },
+      {
+        path: "replyTo",
+        populate: { path: "sender", select: "name profilePic email" },
+      },
+    ]);
 
     const io = getIoInstance();
     io.to(groupId).emit("messageUpdated", message.toObject());
@@ -1256,10 +1322,17 @@ const deleteGroupMessage = async (c: Context) => {
     // path below.
     const { deleteType } = await c.req.json().catch(() => ({}));
 
-    const group = await Group.findById(groupId);
+    // Both reads key off route params, so they're issued together; the
+    // checks still run in their original order before anything is written,
+    // and a failed message read (e.g. a malformed id) only surfaces after
+    // them. Only the membership fields are read from the group.
+    const [group, readMessage] = await Promise.all([
+      Group.findById(groupId).select("participants owner admins").lean(),
+      deferFailure(Message.findById(messageId)),
+    ]);
     if (!group) return c.json({ error: "Group not found" }, 404);
 
-    const isParticipant = group.participants.some(
+    const isParticipant = (group.participants ?? []).some(
       (p: any) => p.toString() === userId
     );
     const isOwner = group.owner?.toString() === userId;
@@ -1269,7 +1342,7 @@ const deleteGroupMessage = async (c: Context) => {
       return c.json({ error: "Not a member of this group" }, 403);
     }
 
-    const message = await Message.findById(messageId);
+    const message = readMessage();
     if (!message) return c.json({ error: "Message not found" }, 404);
     // groupId and messageId are independent route params — without this,
     // isOwner/isAdmin/isParticipant above (computed against the URL's
@@ -1356,17 +1429,24 @@ const toggleGroupReaction = async (c: Context) => {
       return c.json({ error: "Emoji is required" }, 400);
     }
 
-    const group = await Group.findById(groupId);
+    // Both reads key off route params, so they're issued together; the
+    // checks still run in their original order before anything is written,
+    // and a failed message read (e.g. a malformed id) only surfaces after
+    // them. Only the membership fields are read from the group.
+    const [group, readMessage] = await Promise.all([
+      Group.findById(groupId).select("participants owner").lean(),
+      deferFailure(Message.findById(messageId)),
+    ]);
     if (!group) return c.json({ error: "Group not found" }, 404);
 
-    const isParticipant = group.participants.some(
+    const isParticipant = (group.participants ?? []).some(
       (p: any) => p.toString() === authUserId
     );
     if (!isParticipant && group.owner?.toString() !== authUserId) {
       return c.json({ error: "Not a member of this group" }, 403);
     }
 
-    const message = await Message.findById(messageId);
+    const message = readMessage();
     if (!message) return c.json({ error: "Message not found" }, 404);
     // groupId/messageId are independent route params — without this, a
     // member of THIS group could toggle a reaction on a message that
@@ -1456,12 +1536,16 @@ export const markGroupDelivered = async (c: Context) => {
       return c.json({ error: "Invalid group ID" }, 400);
     }
 
-    const group = await Group.findById(groupId).select("participants owner");
+    // Membership is checked BEFORE the message read here, unlike the other
+    // group reads: that read is unbounded (every message not yet delivered
+    // to the caller — for a non-member, nearly the whole history), so it
+    // must never run for someone who isn't in the group.
+    const group = await Group.findById(groupId).select("participants owner").lean();
     if (!group) return c.json({ error: "Group not found" }, 404);
 
     const isMember =
       group.owner?.toString() === userId ||
-      group.participants.some((p: any) => p.toString() === userId);
+      (group.participants ?? []).some((p: any) => p.toString() === userId);
     if (!isMember) {
       return c.json({ error: "Not a member of this group" }, 403);
     }
@@ -1475,7 +1559,9 @@ export const markGroupDelivered = async (c: Context) => {
       groupId: group._id,
       sender: { $ne: userObjectId },
       deliveredTo: { $ne: userObjectId },
-    }).select("_id sender");
+    })
+      .select("_id sender")
+      .lean();
 
     if (undelivered.length === 0) {
       return c.json({ success: true, count: 0 }, 200);
@@ -1526,40 +1612,45 @@ export const getGroupMessages = async (c: Context) => {
     const userId = getUserIdFromJWT(decoded);
     if (!userId) return c.json({ error: "Invalid token payload" }, 401);
 
-    const group = await Group.findById(groupId).select("participants owner");
-    if (!group) return c.json({ error: "Group not found" }, 404);
-
-    const isParticipant = group.participants.some(
-      (p: any) => p.toString() === userId
-    );
-    if (!isParticipant && group.owner?.toString() !== userId) {
-      return c.json({ error: "Not a member of this group" }, 403);
-    }
-
     // Excludes messages this user has "for-me" deleted from their own view —
     // mirrors dmController.ts's getDm / messageController.ts's
     // getMessagesByChannelId, which already apply this same filter.
     const query: Record<string, unknown> = {
-      groupId: group._id,
+      groupId: new mongoose.Types.ObjectId(groupId),
       deletedFor: { $ne: userId },
     };
     if (before && mongoose.Types.ObjectId.isValid(before)) {
       query._id = { $lt: new mongoose.Types.ObjectId(before) };
     }
 
+    // The page only needs the route param, so it's fetched alongside the
+    // membership read instead of after it — and never returned unless the
+    // membership check below passes.
+    //
     // Fetch newest-first (limit + 1 to detect more), then hand back in
     // chronological order so the client can append the page above what it
     // already has. _id is monotonic with creation time, so it doubles as the
     // sort key and the cursor (matches the 1:1 DM getDm pattern).
-    const rows = await Message.find(query)
-      .sort({ _id: -1 })
-      .limit(limit + 1)
-      .populate("sender", "name email profilePic username")
-      .populate({
-        path: "replyTo",
-        populate: { path: "sender", select: "name profilePic email" },
-      })
-      .lean();
+    const [group, rows] = await Promise.all([
+      Group.findById(groupId).select("participants owner").lean(),
+      Message.find(query)
+        .sort({ _id: -1 })
+        .limit(limit + 1)
+        .populate("sender", "name email profilePic username")
+        .populate({
+          path: "replyTo",
+          populate: { path: "sender", select: "name profilePic email" },
+        })
+        .lean(),
+    ]);
+    if (!group) return c.json({ error: "Group not found" }, 404);
+
+    const isParticipant = (group.participants ?? []).some(
+      (p: any) => p.toString() === userId
+    );
+    if (!isParticipant && group.owner?.toString() !== userId) {
+      return c.json({ error: "Not a member of this group" }, 403);
+    }
 
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
@@ -1593,14 +1684,18 @@ export const getGroupCallStatus = async (c: Context) => {
       return c.json({ error: "Invalid group ID" }, 400);
     }
 
-    const group = await Group.findById(groupId).select("participants").lean();
+    // Independent reads, issued together; the call is only returned once
+    // membership is confirmed.
+    const [group, call] = await Promise.all([
+      Group.findById(groupId).select("participants").lean(),
+      getActiveGroupCall(groupId),
+    ]);
     if (!group) return c.json({ error: "Group not found" }, 404);
     const isMember = (group.participants || []).some((p: any) => p.toString() === userId);
     if (!isMember) {
       return c.json({ error: "You are not a member of this group" }, 403);
     }
 
-    const call = await getActiveGroupCall(groupId);
     return c.json({ call });
   } catch (error) {
     console.error("Error fetching group call status:", error);

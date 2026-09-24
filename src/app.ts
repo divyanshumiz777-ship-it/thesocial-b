@@ -2,6 +2,7 @@ import { Context, Hono } from "hono";
 import { cors } from "hono/cors";
 import { getAllowedOrigins, matchOrigin } from "./lib/corsOrigins.ts";
 import cacheMiddleware from "./middleware/cacheMiddleware.ts";
+import { isCacheSkippedPath } from "./lib/cachePolicy.ts";
 import requestLogger from "./middleware/requestLogger.ts";
 import helmetMiddleware from "./middleware/helmetMiddleware.ts";
 import Sentry from "./lib/sentry.ts";
@@ -69,69 +70,17 @@ if (!isTest) {
 
 // ── Cache middleware with corrected skip list ─────────────────────────────────
 //
-// FIX 1: Original SKIP_CACHE_ROUTES didn't match real route paths, so:
-//   - POST message send was skipped (correct — it's a POST, so already skipped)
-//   - GET /message/get-messages/:channelId was NOT skipped even though:
-//     (a) it has no auth → all users share cache:anonymous:... key (privacy leak)
-//     (b) cacheInvalidation patterns targeted wrong paths so new messages
-//         never evicted the cache → stale messages for up to 60s after send
-//
-// FIX 2: get-messages route now has authMiddleware added in messageRoutes.ts
-//   (see that file). With auth, each user gets a scoped cache key.
-//   But we still add get-messages to the skip list because socket events
-//   provide liveness — there's no value in serving a cached message list
-//   that's 60s stale when the socket already delivered the new message.
-//
-// The other affected routes (DM messages, conversations) are also skipped
-// so they always reflect the latest data on mount.
+// The skip list (and why each route is on it) lives in lib/cachePolicy.ts so
+// lib/cacheInvalidation.ts can read the same list: invalidation patterns for
+// skip-listed routes can never match a stored key, and are dropped there
+// instead of each paying a full-keyspace SCAN.
 
 if (!isTest) {
   app.use("*", async (c: Context, next) => {
     const path = new URL(c.req.url).pathname;
 
     // Skip cache for routes where stale data causes visible bugs
-    const skipPaths = [
-      "/api/v1/message/get-messages/", // socket provides liveness
-      "/api/v1/dm/get-dm/", // same
-      "/api/v1/dm/groups/", // group info/members/messages — same rationale as
-      // get-dm above (socket provides liveness); also where a member's
-      // presence dot lives, so a stale read here would look like the
-      // gray-dot-while-online bug even after the actual presence fix.
-      "/api/v1/user/conversations", // always needs fresh
-      "/api/v1/dm/hidden-conversations", // must reflect hide/unhide immediately;
-      // cache runs before authMiddleware → anonymous key shared across users
-      "/api/v1/dm/blocked-users", // same: per-user list, must reflect block/unblock now
-      "/api/v1/dm/theme/", // must reflect a just-set theme immediately on the
-      // next open — invalidated on write too, but this is the same "socket
-      // already provides liveness for THIS session" class of route as get-dm
-      "/api/v1/chat-theme/", // generalized dm/group/community version of the
-      // route above — same rationale, same requirement
-      "/api/v1/notification", // always needs fresh
-      "/api/v1/user/settings", // settings must be current
-      "/api/v1/user/account-info", // gates the password-change form's visibility —
-      // a stale cached response right after linking/unlinking a provider (or in a
-      // test/dev cycle) would show the wrong form state or a confusing error
-      "/api/v1/auth/", // never cache auth
-      "/api/v1/user/friends", // always reflects current friend list
-      "/api/v1/friends/requests/", // pending/sent requests must be fresh after accept/reject
-      "/api/v1/friends/", // friend list via friend routes
-      "/api/v1/user/user-servers", // cache runs before authMiddleware → key is "anonymous",
-      // so all users would share one stale list (own created/joined servers wouldn't show)
-      "/api/v1/saved-items", // save/unsave has no socket-based liveness to fall back on
-      // (unlike messages/DMs above) — saveItem/unsaveItem never invalidated this GET's
-      // cache entry, so the optimistic client-side toggle got silently reverted the
-      // moment SWR's own revalidation re-fetched the still-cached (pre-toggle) list;
-      // per-user list, cheap to compute, no benefit to caching it anyway
-      "/api/v1/message/pinned", // same bug class: togglePinMessage emits
-      // "message:pinned" over the socket, but every listener (including the
-      // pinning user's own client) reacts to it by re-fetching this exact
-      // GET — and togglePinMessage never invalidates this route's cache
-      // entry, so the refetch just replayed the pre-pin cached list until
-      // the cache entry happened to expire (which read as "fixes itself on
-      // reload")
-    ];
-
-    if (skipPaths.some((p) => path.startsWith(p))) {
+    if (isCacheSkippedPath(path)) {
       return next();
     }
 

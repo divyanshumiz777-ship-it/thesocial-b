@@ -227,6 +227,10 @@ UserSchema.index(
 );
 UserSchema.index({ lastSeen: 1 });
 UserSchema.index({ provider: 1, providerAccountId: 1 });
+// "Who has blocked the viewer": User.find({ blockedUsers: viewerId }) runs on
+// getServerById and getMessagesByChannelId — the two busiest reads — and
+// without this multikey index it scanned the entire users collection.
+UserSchema.index({ blockedUsers: 1 });
 
 const User = mongoose.model<IUser>("User", UserSchema);
 

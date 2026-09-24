@@ -577,7 +577,12 @@ async function startServer() {
         // here, at a real last-socket-disconnect, making it the clean
         // away-duration signal the Catch Me Up digest's eligibility check
         // needs.
-        await User.findByIdAndUpdate(userId, { lastSeen, lastDisconnectedAt: lastSeen });
+        // updateOne: the result was never read, and findByIdAndUpdate
+        // shipped back (and hydrated) the user's entire document.
+        await User.updateOne(
+          { _id: userId },
+          { $set: { lastSeen, lastDisconnectedAt: lastSeen } },
+        );
       } catch (err) {
         console.error("Failed to persist lastSeen on offline:", err);
       }
@@ -781,14 +786,23 @@ async function startServer() {
           // used to be able to join any server's room and passively receive
           // those events. Public servers stay open to anyone (their info is
           // already visible via search/browse).
-          const server = await DiscordServer.findById(roomId)
-            .select("owner visibility")
-            .lean();
+          //
+          // The membership read runs alongside the server read (it was a
+          // second serial round trip for every private-server open and
+          // every reconnect re-join). It's only consulted when the server is
+          // neither public nor owned — and a failure there denies, exactly as
+          // it did when it ran on its own, without blocking a public join.
+          const [server, membership] = await Promise.all([
+            DiscordServer.findById(roomId).select("owner visibility").lean(),
+            ServerMember.exists({ server: roomId, user: connectedUserId }).catch(
+              () => null,
+            ),
+          ]);
           if (!server) return;
           const isAllowed =
             server.visibility === "public" ||
             server.owner?.toString() === connectedUserId ||
-            (await ServerMember.exists({ server: roomId, user: connectedUserId }));
+            !!membership;
           if (!isAllowed) {
             console.warn(
               `join-server denied: user ${connectedUserId} is not a member of server ${roomId}`,

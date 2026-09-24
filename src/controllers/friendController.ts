@@ -13,8 +13,7 @@ import {
 } from "../lib/profilePrivacy.ts";
 import { canViewRelationships } from "./followController.ts";
 import {
-  createNotification,
-  sendNotificationViaSocket,
+  notifyInBackground,
 } from "./notificationController.ts";
 import { isFriendRequestBlocked } from "../lib/serverPrivacy.ts";
 
@@ -100,7 +99,9 @@ export const sendFriendRequest = async (c: Context) => {
       // triggers a push via notificationController's sendPushToUser.
       const resentSenderName =
         (existingRequest.sender as any)?.name || "Someone";
-      const resentNotification = await createNotification({
+      // Not awaited — the response doesn't include it (see
+      // notifyInBackground).
+      notifyInBackground(io, {
         recipient: receiverId,
         sender: senderId,
         type: "friend_request",
@@ -109,9 +110,6 @@ export const sendFriendRequest = async (c: Context) => {
         metadata: { friendRequestId: existingRequest._id.toString() },
         actionUrl: `/profile/${senderId}`,
       });
-      if (resentNotification) {
-        sendNotificationViaSocket(io, receiverId, resentNotification);
-      }
 
       return c.json(
         {
@@ -142,7 +140,8 @@ export const sendFriendRequest = async (c: Context) => {
 
     // See the resend branch above — same push-delivery gap DMs already had.
     const newSenderName = (friendRequest.sender as any)?.name || "Someone";
-    const newNotification = await createNotification({
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: receiverId,
       sender: senderId,
       type: "friend_request",
@@ -151,9 +150,6 @@ export const sendFriendRequest = async (c: Context) => {
       metadata: { friendRequestId: friendRequest._id.toString() },
       actionUrl: `/profile/${senderId}`,
     });
-    if (newNotification) {
-      sendNotificationViaSocket(io, receiverId, newNotification);
-    }
 
     return c.json(
       {
@@ -280,7 +276,8 @@ export const acceptFriendRequest = async (c: Context) => {
     // sync only, not something they need pushed to them. Same push-delivery
     // gap DMs already had (see dmController.ts's createDm).
     const accepterName = receiver?.name || "Someone";
-    const acceptNotification = await createNotification({
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: friendRequest.sender.toString(),
       sender: userId,
       type: "friend_accepted",
@@ -289,13 +286,6 @@ export const acceptFriendRequest = async (c: Context) => {
       metadata: { friendRequestId: friendRequest._id.toString() },
       actionUrl: `/profile/${userId}`,
     });
-    if (acceptNotification) {
-      sendNotificationViaSocket(
-        io,
-        friendRequest.sender.toString(),
-        acceptNotification
-      );
-    }
 
     return c.json({
       message: "Friend request accepted",
@@ -478,21 +468,25 @@ export const removeFriend = async (c: Context) => {
     const conversationAction =
       body.conversationAction === "delete" ? "delete" : "keep";
 
-    await User.findByIdAndUpdate(userId, {
-      $pull: { friends: friendId },
-    });
-
-    await User.findByIdAndUpdate(friendId, {
-      $pull: { friends: userId },
-    });
+    // The two unfriend writes and the conversation lookup are independent,
+    // so they go out together (they were three sequential round trips).
+    const [, , conversation] = await Promise.all([
+      User.updateOne({ _id: userId }, { $pull: { friends: friendId } }),
+      User.updateOne({ _id: friendId }, { $pull: { friends: userId } }),
+      conversationAction === "delete"
+        ? Conversation.findOne({
+            participants: { $all: [userId, friendId], $size: 2 },
+          })
+            // Only the fields updated below — not the unbounded messages
+            // array. save() on a projected doc writes just the modified paths.
+            .select("deletedFor deletedAt")
+        : Promise.resolve(null),
+    ]);
 
     const io = getIoInstance();
 
     let removedConversationId: string | null = null;
     if (conversationAction === "delete") {
-      const conversation = await Conversation.findOne({
-        participants: { $all: [userId, friendId], $size: 2 },
-      });
       if (conversation) {
         conversation.deletedFor = (conversation.deletedFor ?? []).filter(
           (u) => u !== null && u !== undefined
@@ -541,31 +535,37 @@ export const getUserProfile = async (c: Context) => {
       return c.json({ error: "Invalid user ID" }, 400);
     }
 
-    const userProfile = await User.findById(userId).select(
-      "name email profilePic lastSeen about customStatus settings"
-    );
+    // Mounted on every DM open (useFriendshipStatus) and uncached; the four
+    // reads are independent, so they go out together instead of in series.
+    const [userProfile, currentUser, followEdge, pendingRequest] =
+      await Promise.all([
+        User.findById(userId).select(
+          "name email profilePic lastSeen about customStatus settings"
+        ),
+        // Only `friends` is read — not the viewer's whole document.
+        User.findById(currentUserId).select("friends"),
+        Follow.exists({
+          follower: currentUserId,
+          followee: userId,
+          status: "accepted",
+        }),
+        FriendRequest.findOne({
+          $or: [
+            { sender: currentUserId, receiver: userId },
+            { sender: userId, receiver: currentUserId },
+          ],
+          status: "pending",
+        }),
+      ]);
 
     if (!userProfile) {
       return c.json({ error: "User not found" }, 404);
     }
 
-    const currentUser = await User.findById(currentUserId);
     const isFriend = !!currentUser?.friends?.includes(
       new mongoose.Types.ObjectId(userId)
     );
-    const isFollower = !!(await Follow.exists({
-      follower: currentUserId,
-      followee: userId,
-      status: "accepted",
-    }));
-
-    const pendingRequest = await FriendRequest.findOne({
-      $or: [
-        { sender: currentUserId, receiver: userId },
-        { sender: userId, receiver: currentUserId },
-      ],
-      status: "pending",
-    });
+    const isFollower = !!followEdge;
 
     const view = buildProfileView(userProfile, {
       viewerId: currentUserId,
@@ -631,44 +631,48 @@ export const searchUsers = async (c: Context) => {
       .select("name username email profilePic lastSeen about verified customStatus settings")
       .limit(onlyCreators ? 60 : 20);
 
-    const creatorIds = new Set(
-      (
-        await Reel.distinct("creator_id", {
-          creator_id: { $in: users.map((u) => u._id) },
+    // The three enrichment reads only depend on the result set, so they run
+    // concurrently (they used to be three sequential round trips). They're
+    // keyed on every candidate — a superset of filteredUsers when
+    // onlyCreators trims it — and only ever consulted for users that survive
+    // the filter, so the output is unchanged.
+    const candidateIds = users.map((u) => u._id);
+    const [creatorIdList, followingIdList, pendingWithResults] =
+      await Promise.all([
+        Reel.distinct("creator_id", {
+          creator_id: { $in: candidateIds },
           isDeleted: { $ne: true },
-        })
-      ).map((id) => id.toString())
-    );
+        }),
+        Follow.find({
+          follower: currentUserId,
+          followee: { $in: candidateIds },
+          status: "accepted",
+        }).distinct("followee"),
+        // Lets the mobile client hide/relabel the "Send request" button per
+        // result instead of showing it unconditionally for every match,
+        // including people already friends (previously indistinguishable
+        // from a stranger) — mirrors the isFriend field getAllUsers
+        // (userController.ts) already returns for the same reason, just
+        // missing here until now. requestStatus additionally distinguishes
+        // "I already sent them a request" from "they already sent ME one" so
+        // the client can show the right label/action for either direction,
+        // not just a flat "pending".
+        FriendRequest.find({
+          $or: [
+            { sender: currentUserId, receiver: { $in: candidateIds } },
+            { sender: { $in: candidateIds }, receiver: currentUserId },
+          ],
+          status: "pending",
+        }).select("sender receiver"),
+      ]);
+
+    const creatorIds = new Set(creatorIdList.map((id) => id.toString()));
 
     const filteredUsers = onlyCreators
       ? users.filter((u) => creatorIds.has(u._id.toString())).slice(0, 20)
       : users;
 
-    const myFollowingIds = new Set(
-      (
-        await Follow.find({
-          follower: currentUserId,
-          followee: { $in: filteredUsers.map((u) => u._id) },
-          status: "accepted",
-        }).distinct("followee")
-      ).map((id) => id.toString())
-    );
-
-    // Lets the mobile client hide/relabel the "Send request" button per
-    // result instead of showing it unconditionally for every match,
-    // including people already friends (previously indistinguishable from a
-    // stranger) — mirrors the isFriend field getAllUsers (userController.ts)
-    // already returns for the same reason, just missing here until now.
-    // requestStatus additionally distinguishes "I already sent them a
-    // request" from "they already sent ME one" so the client can show the
-    // right label/action for either direction, not just a flat "pending".
-    const pendingWithResults = await FriendRequest.find({
-      $or: [
-        { sender: currentUserId, receiver: { $in: filteredUsers.map((u) => u._id) } },
-        { sender: { $in: filteredUsers.map((u) => u._id) }, receiver: currentUserId },
-      ],
-      status: "pending",
-    }).select("sender receiver");
+    const myFollowingIds = new Set(followingIdList.map((id) => id.toString()));
     const requestStatusByUserId = new Map<string, "sent" | "received">();
     for (const req of pendingWithResults) {
       if (req.sender.toString() === currentUserId) {

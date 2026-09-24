@@ -5,7 +5,10 @@ export const checkPermission = async (
   userId: string,
   requiredRole: string
 ): Promise<boolean> => {
-  const server = await DiscordServer.findOne({
+  // exists(), not findOne(): only the yes/no is used, and findOne shipped
+  // back the whole server document (embedded members + joinRequests arrays)
+  // on every permission check.
+  const server = await DiscordServer.exists({
     _id: serverId,
     $or: [
       { owner: userId },
@@ -15,7 +18,7 @@ export const checkPermission = async (
         },
       },
     ],
-  }).lean();
+  });
 
   return !!server;
 };

@@ -11,7 +11,7 @@ import ServerMember from "../models/ServerMember.ts";
 import AuditLog from "../models/AuditLog.ts";
 import Appeal from "../models/Appeal.ts";
 import { applyBan, applyMute } from "../lib/moderationActions.ts";
-import { createNotification, sendNotificationViaSocket } from "./notificationController.ts";
+import { notifyInBackground } from "./notificationController.ts";
 import { invalidateAfterServerUpdate } from "../lib/cacheInvalidation.ts";
 import { getIoInstance } from "../config/socket.ts";
 import {
@@ -348,7 +348,8 @@ export const resolveReport = async (c: Context) => {
     };
     await report.save();
 
-    const notification = await createNotification({
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: reportedUserId,
       type: action === "ban" ? "banned" : "muted",
       title: action === "ban" ? "You were banned from a server" : "You were muted in a server",
@@ -359,7 +360,6 @@ export const resolveReport = async (c: Context) => {
       actionUrl: `/appeal?serverId=${serverId}&action=${action}`,
       metadata: { serverId, serverName: server?.name, muteExpiresAt: expiresAt },
     });
-    if (notification) sendNotificationViaSocket(io, reportedUserId, notification);
 
     io.to("admin-live").emit("admin:report-resolved", { reportId, action });
 
@@ -501,7 +501,8 @@ export const resolveAppeal = async (c: Context) => {
     appeal.resolvedAt = new Date();
     await appeal.save();
 
-    const notification = await createNotification({
+    // Not awaited — the response doesn't include it (see notifyInBackground).
+    notifyInBackground(io, {
       recipient: appeal.user.toString(),
       type: "appeal_resolved",
       title: "Your appeal was reviewed",
@@ -511,7 +512,6 @@ export const resolveAppeal = async (c: Context) => {
           : `Your appeal was reviewed and the original decision was upheld.`,
       metadata: { serverId: appeal.server, resolution },
     });
-    if (notification) sendNotificationViaSocket(io, appeal.user.toString(), notification);
 
     io.to("admin-live").emit("admin:appeal-resolved", { appealId, resolution });
 

@@ -36,30 +36,17 @@ const REDACTED_AUTHOR = { name: "Private User", profilePic: "", username: undefi
  * viewer can't see that author's full profile (private/friends/followers
  * tiers). Keeps the same shape so existing frontend rendering doesn't branch.
  */
-async function redactRestrictedAuthors<T extends { user_id?: any }>(
+/**
+ * Pure: the viewer's friend set and the set of these authors they follow are
+ * passed in, so the caller can load them concurrently with its own reads
+ * rather than after them.
+ */
+function redactRestrictedAuthors<T extends { user_id?: any }>(
   docs: T[],
   viewerId: string,
-): Promise<T[]> {
-  const authorIds = Array.from(
-    new Set(
-      docs
-        .map((d) => d.user_id?._id?.toString())
-        .filter((id): id is string => !!id && id !== viewerId),
-    ),
-  );
-  if (authorIds.length === 0) return docs;
-
-  const [viewer, followingRows] = await Promise.all([
-    User.findById(viewerId).select("friends"),
-    Follow.find({
-      follower: viewerId,
-      followee: { $in: authorIds },
-      status: "accepted",
-    }).distinct("followee"),
-  ]);
-  const friendSet = new Set((viewer?.friends ?? []).map((f) => f.toString()));
-  const followingSet = new Set(followingRows.map((id) => id.toString()));
-
+  friendSet: Set<string>,
+  followingSet: Set<string>,
+): T[] {
   return docs.map((d) => {
     const author = d.user_id;
     const authorId = author?._id?.toString();
@@ -108,27 +95,43 @@ async function generateReelCaptionsAsync(reelId: string, videoUrl: string) {
 const broadcastCreator = (creatorId: string, event: string, payload: object) =>
   broadcastToRoom(`creator:${creatorId}`, event, payload);
 
+/**
+ * One atomic update instead of findById + save (two round trips, and
+ * concurrent events lost increments: both read N, both saved N + 1). For a
+ * like, resolves to the reel's new likeCount doc (for the broadcast), or null
+ * if the reel doesn't exist — an unlike never takes likeCount below 0.
+ */
 const updateReelCount = async (
   reel_id: string,
   event_type: string,
   liked?: boolean,
 ) => {
-  const reel = await Reel.findById(reel_id);
-  if (!reel) return;
-
   switch (event_type) {
     case "like":
-      if (liked) reel.likeCount += 1;
-      else reel.likeCount = Math.max(0, reel.likeCount - 1);
-      break;
+      if (liked) {
+        return Reel.findOneAndUpdate(
+          { _id: reel_id },
+          { $inc: { likeCount: 1 } },
+          { new: true, projection: { likeCount: 1 } },
+        );
+      }
+      return (
+        (await Reel.findOneAndUpdate(
+          { _id: reel_id, likeCount: { $gt: 0 } },
+          { $inc: { likeCount: -1 } },
+          { new: true, projection: { likeCount: 1 } },
+        )) ??
+        // Already at 0 (or the reel is gone): nothing to decrement.
+        (await Reel.findById(reel_id).select("likeCount"))
+      );
     case "view":
-      reel.viewCount += 1;
-      break;
+      await Reel.updateOne({ _id: reel_id }, { $inc: { viewCount: 1 } });
+      return null;
     case "share":
-      reel.shareCount += 1;
-      break;
+      await Reel.updateOne({ _id: reel_id }, { $inc: { shareCount: 1 } });
+      return null;
   }
-  await reel.save();
+  return null;
 };
 
 const updateInteractionByEvent = (
@@ -285,15 +288,21 @@ export const trackReelEvent = async (c: Context) => {
     updateInteractionByEvent(interaction, event_type, watch_time);
 
     interaction.last_interaction_at = new Date();
-    await interaction.save();
 
-    if (["like", "view", "share"].includes(event_type)) {
-      await updateReelCount(reel_id, event_type, interaction.liked);
+    // The counter update stays AFTER the interaction save: if the save fails
+    // (e.g. two concurrent first events for the same user+reel, where the
+    // unique {user_id, reel_id} index rejects one), the count must not move
+    // — running them concurrently double-counted exactly that case.
+    await interaction.save();
+    let updated = null;
+    if (event_type === "view" || event_type === "share") {
+      await updateReelCount(reel_id, event_type);
+    } else if (event_type === "like") {
+      updated = await updateReelCount(reel_id, event_type, interaction.liked);
     }
 
     // Broadcast real-time count updates to all viewers of this reel
     if (event_type === "like") {
-      const updated = await Reel.findById(reel_id).select("likeCount");
       if (updated) {
         broadcastReel(reel_id, "reel:like-updated", {
           reelId: reel_id,
@@ -632,17 +641,50 @@ export const getComments = async (c: Context) => {
 
     const skip = (page - 1) * limit;
 
-    const comments = await ReelComment.find({ reel_id: reelId, isDeleted: false, parentCommentId: null })
-      .sort({ created_at: -1 })
-      .skip(skip)
-      .limit(limit)
-      .populate("user_id", "name profilePic username settings.privacy.profileVisibility");
+    const filter = { reel_id: reelId, isDeleted: false, parentCommentId: null };
 
-    const total = await ReelComment.countDocuments({ reel_id: reelId, isDeleted: false, parentCommentId: null });
+    // Round trip 1: the page, the total, and the viewer's friends are
+    // independent. Round trip 2: the authors' profiles (populate) and which
+    // of those authors the viewer follows — both need only the page's
+    // author ids. Previously four sequential steps.
+    const [comments, total, viewer] = await Promise.all([
+      ReelComment.find(filter)
+        .sort({ created_at: -1 })
+        .skip(skip)
+        .limit(limit),
+      ReelComment.countDocuments(filter),
+      User.findById(userId).select("friends"),
+    ]);
+
+    const authorIds = Array.from(
+      new Set(
+        comments
+          .map((c: any) => c.user_id?.toString())
+          .filter((id): id is string => !!id && id !== userId),
+      ),
+    );
+    const [, followingRows] = await Promise.all([
+      ReelComment.populate(comments, {
+        path: "user_id",
+        select: "name profilePic username settings.privacy.profileVisibility",
+      }),
+      authorIds.length
+        ? Follow.find({
+            follower: userId,
+            followee: { $in: authorIds },
+            status: "accepted",
+          }).distinct("followee")
+        : Promise.resolve([]),
+    ]);
 
     const userObjId = new Types.ObjectId(userId);
     const plainComments = comments.map((c: any) => c.toObject());
-    const redacted = await redactRestrictedAuthors(plainComments, userId);
+    const redacted = redactRestrictedAuthors(
+      plainComments,
+      userId,
+      new Set((viewer?.friends ?? []).map((f) => f.toString())),
+      new Set(followingRows.map((id) => id.toString())),
+    );
     const commentsWithMeta = redacted.map((c: any) => ({
       ...c,
       isLiked: c.likedBy.some((id: Types.ObjectId) => id.equals(userObjId)),
@@ -674,13 +716,15 @@ export const addComment = async (c: Context) => {
     });
 
     await comment.save();
-    await comment.populate("user_id", "name profilePic username");
-
-    const updatedReel = await Reel.findByIdAndUpdate(
-      reelId,
-      { $inc: { commentCount: 1 } },
-      { new: true }
-    ).select("commentCount");
+    // Independent once the comment exists, so they run concurrently.
+    const [, updatedReel] = await Promise.all([
+      comment.populate("user_id", "name profilePic username"),
+      Reel.findByIdAndUpdate(
+        reelId,
+        { $inc: { commentCount: 1 } },
+        { new: true }
+      ).select("commentCount"),
+    ]);
 
     // Other viewers' open comment panels only had the count-only event to go
     // on (no comment data was ever broadcast), so a new comment never showed
@@ -711,6 +755,8 @@ export const deleteComment = async (c: Context) => {
     if (comment.user_id.toString() !== userId) return c.json({ error: "Unauthorized" }, 403);
 
     comment.isDeleted = true;
+    // The counter update stays after the save: if the save fails, the count
+    // must not move (and a retried delete would otherwise decrement again).
     await comment.save();
 
     const updatedReel = await Reel.findByIdAndUpdate(

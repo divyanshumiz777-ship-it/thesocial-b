@@ -11,6 +11,11 @@ vi.mock("../src/lib/redis.ts", () => ({
       store.set(key, value);
       return true;
     }),
+    // The middleware's background fill; the connection is "ready" here.
+    setIfReady: vi.fn(async (key: string, value: any) => {
+      store.set(key, value);
+      return true;
+    }),
     del: vi.fn(async (key: string) => store.delete(key)),
     delPattern: vi.fn(async (pattern: string) => {
       // Translate the redis glob to a regex for the in-memory store.
@@ -32,6 +37,7 @@ vi.mock("../src/lib/redis.ts", () => ({
 import cacheMiddleware from "../src/middleware/cacheMiddleware";
 import { CacheInvalidator } from "../src/lib/cacheInvalidation";
 import { cache } from "../src/lib/redis.ts";
+import { canMatchCachedKey, isCacheSkippedPath } from "../src/lib/cachePolicy.ts";
 
 const SECRET = "test-secret-key-for-testing-only";
 const USER_A = "507f1f77bcf86cd799439011";
@@ -60,6 +66,7 @@ function makeContext(opts: {
   path?: string;
   token?: string;
   responseBody?: any;
+  responseHeaders?: Record<string, string>;
 }) {
   const headers: Record<string, string> = {};
   const c: any = {
@@ -82,7 +89,7 @@ function makeContext(opts: {
   const next = vi.fn(async () => {
     c.res = new Response(JSON.stringify(opts.responseBody ?? { fresh: true }), {
       status: 200,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...opts.responseHeaders },
     });
   });
   return { c, next, headers };
@@ -130,6 +137,18 @@ describe("cacheMiddleware — per-viewer key isolation", () => {
     expect(await (res as Response).json()).toEqual({ cached: true });
   });
 
+  it("never stores a response the handler marked Cache-Control: no-store", async () => {
+    const { c, next } = makeContext({
+      token: tokenA,
+      path: "/api/v1/webrtc/turn-credentials",
+      responseBody: { iceServers: [] },
+      responseHeaders: { "cache-control": "no-store" },
+    });
+    await cacheMiddleware(c, next);
+    expect(next).toHaveBeenCalled();
+    expect(store.size).toBe(0);
+  });
+
   it("skips non-GET requests entirely", async () => {
     const { c, next } = makeContext({ method: "POST", token: tokenA });
     await cacheMiddleware(c, next);
@@ -163,5 +182,56 @@ describe("CacheInvalidator.invalidateFollowGraph", () => {
     expect(store.has(`cache:third:/api/v1/user/user-detail/unrelated-user`)).toBe(true);
     expect(store.has(`cache:third:/api/v1/follow/unrelated-user/status`)).toBe(true);
     expect(cache.delPattern).toHaveBeenCalled();
+  });
+});
+
+describe("cachePolicy.canMatchCachedKey — dead invalidation patterns are dropped", () => {
+  it("drops patterns whose literal path prefix is skip-listed (never cached)", () => {
+    expect(canMatchCachedKey("cache:*:/api/v1/dm/groups/abc*")).toBe(false);
+    expect(canMatchCachedKey("cache:*:/api/v1/dm/groups/my-groups*")).toBe(false);
+    expect(canMatchCachedKey("cache:*:/api/v1/message/get-messages/abc*")).toBe(false);
+    expect(canMatchCachedKey("cache:*:/api/v1/dm/get-dm/abc*")).toBe(false);
+    expect(canMatchCachedKey("cache:*:/api/v1/user/conversations*")).toBe(false);
+    expect(canMatchCachedKey("cache:*:/api/v1/user/user-servers*")).toBe(false);
+    // Skipped by the middleware's own URL-substring list.
+    expect(canMatchCachedKey("cache:*:/api/v1/user/settings*")).toBe(false);
+  });
+
+  it("keeps patterns that can match a cached route, and viewer-wide patterns", () => {
+    expect(canMatchCachedKey("cache:*:/api/v1/server/get-server/abc*")).toBe(true);
+    expect(canMatchCachedKey("cache:*:/api/v1/user/user-detail/abc*")).toBe(true);
+    expect(canMatchCachedKey(`cache:${USER_A}:/api/v1/follow/*`)).toBe(true);
+    expect(canMatchCachedKey(`cache:${USER_A}:*`)).toBe(true);
+    expect(canMatchCachedKey("cache:*")).toBe(true);
+  });
+
+  it("agrees with the middleware: a path is skipped iff every key under it is uncacheable", () => {
+    expect(isCacheSkippedPath("/api/v1/dm/groups/abc/messages")).toBe(true);
+    expect(isCacheSkippedPath("/api/v1/server/get-server/abc")).toBe(false);
+  });
+});
+
+describe("CacheInvalidator — skips SCANs that can never match", () => {
+  it("invalidateGroup makes no Redis calls at all (both patterns are skip-listed)", async () => {
+    await CacheInvalidator.invalidateGroup("abc");
+    expect(cache.delPattern).not.toHaveBeenCalled();
+  });
+
+  it("invalidateServer only scans the live get-server pattern", async () => {
+    store.set(`cache:${USER_A}:/api/v1/server/get-server/srv1`, {});
+    store.set(`cache:${USER_B}:/api/v1/server/get-server/srv2`, {});
+    await CacheInvalidator.invalidateServer("srv1");
+    expect(cache.delPattern).toHaveBeenCalledTimes(1);
+    expect(cache.delPattern).toHaveBeenCalledWith("cache:*:/api/v1/server/get-server/srv1*");
+    expect(store.has(`cache:${USER_A}:/api/v1/server/get-server/srv1`)).toBe(false);
+    expect(store.has(`cache:${USER_B}:/api/v1/server/get-server/srv2`)).toBe(true);
+  });
+
+  it("invalidateConversation keeps the viewer-wide pattern and drops the dead route patterns", async () => {
+    store.set(`cache:${USER_A}:/api/v1/follow/x/status`, {});
+    await CacheInvalidator.invalidateConversation("conv1", USER_A);
+    expect(cache.delPattern).toHaveBeenCalledTimes(1);
+    expect(cache.delPattern).toHaveBeenCalledWith(`cache:${USER_A}:*`);
+    expect(store.has(`cache:${USER_A}:/api/v1/follow/x/status`)).toBe(false);
   });
 });

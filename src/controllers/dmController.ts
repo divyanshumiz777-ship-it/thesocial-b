@@ -11,6 +11,7 @@ import {
 } from "../lib/cacheInvalidation.ts";
 import { formatSingleConversationForUser } from "../lib/dmFormatting.ts";
 import { isMemberDmBlocked } from "../lib/serverPrivacy.ts";
+import { deferFailure } from "../lib/deferFailure.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
 import { isValidChatTheme } from "../constants/chatThemes.ts";
 import { createNotification, sendNotificationViaSocket } from "./notificationController.ts";
@@ -96,12 +97,43 @@ export const createDm = async (c: Context) => {
     // same way below; ordering the CHECKS no longer means paying for three
     // serial round trips to the database. On the common path where every
     // check passes, this is the difference between 3 round trips and 1.
-    const [sender, receiver, dmBlocked, existingConversation] =
+    //
+    // The last two are what the new message gets populated with below — the
+    // sender's public profile (a separate, narrow read: `sender` above is the
+    // full document the checks need, which must never be what's serialized)
+    // and the replied-to message, whose id is known up front. Fetching them
+    // here instead of re-reading the inserted message with a populate chain
+    // takes 2-3 round trips off every send. Both are wasted only on a
+    // rejected send. The prefetch id comes from the same schema cast
+    // Message.create applies to `replyTo`, so it reads exactly the message
+    // the insert will reference; a value that cast rejects isn't prefetched,
+    // and Message.create rejects it exactly as before.
+    let replyToId: mongoose.Types.ObjectId | null = null;
+    if (replyTo) {
+      try {
+        replyToId = Message.schema.path("replyTo").cast(replyTo) ?? null;
+      } catch {
+        replyToId = null;
+      }
+    }
+    // Those two are deferred (see lib/deferFailure.ts): the old code only
+    // read them after the insert, so a failure of either must not pre-empt
+    // the checks or the idempotent-retry 200 — it surfaces where they're
+    // used, after the insert, as the old post-insert populate's did.
+    const [sender, receiver, dmBlocked, existingConversation, readSenderProfile, readReplyTo] =
       await Promise.all([
         User.findById(senderId),
         User.findById(receiverId),
         isMemberDmBlocked(senderId, receiverId),
         Conversation.findOne({ participants: { $all: participants } }),
+        deferFailure(User.findById(senderId).select("name profilePic email about")),
+        deferFailure(
+          replyToId
+            ? Message.findById(replyToId)
+                .populate({ path: "sender", select: "name profilePic email" })
+                
+            : Promise.resolve(undefined)
+        ),
       ]);
     if (!sender) {
       return c.json({ error: "Sender not found" }, 404);
@@ -157,7 +189,9 @@ export const createDm = async (c: Context) => {
     // twice. Returning the already-created message instead — same shape,
     // 200 instead of 201 — makes this endpoint safe to retry, which is the
     // whole reason retries were disabled client-side before this existed.
-    if (clientMessageId) {
+    // Skipped for a conversation this request just created: it can't have
+    // any messages yet, so the lookup could only ever come back empty.
+    if (clientMessageId && existingConversation) {
       const existing = await findByClientMessageId(conversation._id, senderId, clientMessageId);
       if (existing) return c.json(existing, 200);
     }
@@ -213,11 +247,11 @@ export const createDm = async (c: Context) => {
     // each participant's per-user `deletedAt` cutoff — otherwise the conversation
     // resurfaces in the list but reads still filter out all history before the
     // old cutoff, producing a "ghost" empty conversation.
-    // Run alongside the populated-message read below — that query keys off
-    // newMessage._id from the Message.create above, not off this update's
-    // result (which isn't even used), so the two are independent.
-    const [, populatedMessage] = await Promise.all([
-      Conversation.findByIdAndUpdate(conversation._id, {
+    // Still completes before the emits below, so a participant's client that
+    // refetches on conversation:activity sees the conversation un-hidden.
+    await Conversation.updateOne(
+      { _id: conversation._id },
+      {
         $push: { messages: newMessage._id },
         $pull: {
           hiddenFor: { $in: [senderId, receiverId] },
@@ -227,17 +261,18 @@ export const createDm = async (c: Context) => {
           [`deletedAt.${senderId}`]: "",
           [`deletedAt.${receiverId}`]: "",
         },
-      }),
-      Message.findById(newMessage._id)
-        .populate({
-          path: "sender",
-          select: "name profilePic email about",
-        })
-        .populate({
-          path: "replyTo",
-          populate: { path: "sender", select: "name profilePic email" },
-        }),
-    ]);
+      }
+    );
+
+    // Populated in memory with the docs read up front, instead of re-reading
+    // the message just inserted. Assigning a document of the ref'd model
+    // marks the path populated, so this serializes exactly as the old
+    // findById + populate did — including null for a replied-to message
+    // that no longer exists.
+    newMessage.set("sender", readSenderProfile());
+    const replyToDoc = readReplyTo();
+    if (replyToDoc !== undefined) newMessage.set("replyTo", replyToDoc);
+    const populatedMessage = newMessage;
 
     if (io) {
       // Open chat (participants currently in the conversation room).
@@ -358,12 +393,15 @@ export const findOrRestoreDm = async (c: Context) => {
   }
 
   try {
-    const me = await User.findById(currentUserId).select(
-      "friends blockedUsers"
-    );
+    // Independent reads, issued together; the checks below still run (and
+    // short-circuit) in their original order.
+    const participants = [currentUserId, receiverId].sort();
+    const [me, other, conversation] = await Promise.all([
+      User.findById(currentUserId).select("friends blockedUsers"),
+      User.findById(receiverId).select("blockedUsers"),
+      Conversation.findOne({ participants: { $all: participants } }),
+    ]);
     if (!me) return c.json({ error: "User not found" }, 404);
-
-    const other = await User.findById(receiverId).select("blockedUsers");
     if (!other) return c.json({ error: "Receiver not found" }, 404);
 
     if (other.blockedUsers?.some((u) => u.toString() === currentUserId)) {
@@ -383,11 +421,6 @@ export const findOrRestoreDm = async (c: Context) => {
         403
       );
     }
-
-    const participants = [currentUserId, receiverId].sort();
-    const conversation = await Conversation.findOne({
-      participants: { $all: participants },
-    });
 
     if (!conversation) {
       return c.json({ exists: false }, 200);
@@ -455,9 +488,37 @@ export const getDm = async (c: Context) => {
   }
 
   try {
-    const conversation = await Conversation.findById(conversationId).select(
-      "participants deletedAt"
-    );
+    const fetchPage = (deletedAt?: Date) => {
+      const messageQuery: any = {
+        conversationId,
+        deletedFor: { $ne: user.id },
+      };
+      if (deletedAt) messageQuery.createdAt = { $gt: deletedAt };
+      if (cursor) messageQuery._id = { $lt: cursor };
+
+      return Message.find(messageQuery)
+        .populate({
+          path: "sender",
+          select: "name profilePic email about",
+        })
+        .populate({
+          path: "replyTo",
+          populate: { path: "sender", select: "name profilePic email" },
+        })
+        .sort({ _id: -1 })
+        .limit(limit + 1);
+    };
+
+    // The page only depends on the conversation for the caller's per-user
+    // delete cutoff, which most users never set — so the no-cutoff page is
+    // fetched speculatively alongside the conversation (every chat open and
+    // scroll-up used to wait on the conversation read first). It's only used
+    // when no cutoff applies; otherwise it's discarded and re-queried with
+    // it, and nothing is returned before the participant check.
+    const [conversation, speculativePage] = await Promise.all([
+      Conversation.findById(conversationId).select("participants deletedAt"),
+      fetchPage(),
+    ]);
     if (!conversation) return c.json({ error: "Conversation not found" }, 404);
 
     const isParticipant = conversation.participants?.some(
@@ -471,25 +532,7 @@ export const getDm = async (c: Context) => {
     }
 
     const deletedAt = conversation.deletedAt?.get(user?.id?.toString());
-
-    const messageQuery: any = {
-      conversationId,
-      deletedFor: { $ne: user.id },
-    };
-    if (deletedAt) messageQuery.createdAt = { $gt: deletedAt };
-    if (cursor) messageQuery._id = { $lt: cursor };
-
-    const page = await Message.find(messageQuery)
-      .populate({
-        path: "sender",
-        select: "name profilePic email about",
-      })
-      .populate({
-        path: "replyTo",
-        populate: { path: "sender", select: "name profilePic email" },
-      })
-      .sort({ _id: -1 })
-      .limit(limit + 1);
+    const page = deletedAt ? await fetchPage(deletedAt) : speculativePage;
 
     const hasMore = page.length > limit;
     const trimmed = hasMore ? page.slice(0, limit) : page;
@@ -530,16 +573,24 @@ export const editMessage = async (c: Context) => {
     // emitConversationActivity below) straight into that unrelated
     // conversation's real participants, leaking content and corrupting
     // their "last message" preview.
-    const updatedMessage = await Message.findOneAndUpdate(
-      { _id: messageId, sender: userId, conversationId },
-      { content, edited: true },
-      { new: true }
-    )
-      .populate({ path: "sender", select: "name profilePic email about" })
-      .populate({
-        path: "replyTo",
-        populate: { path: "sender", select: "name profilePic email" },
-      });
+    //
+    // The participants read (only for the activity emit) needs just the
+    // route param, so it runs alongside the update instead of after it.
+    const [updatedMessage, conversation] = await Promise.all([
+      Message.findOneAndUpdate(
+        { _id: messageId, sender: userId, conversationId },
+        { content, edited: true },
+        { new: true }
+      )
+        .populate({ path: "sender", select: "name profilePic email about" })
+        .populate({
+          path: "replyTo",
+          populate: { path: "sender", select: "name profilePic email" },
+        }),
+      io
+        ? Conversation.findById(conversationId).select("participants")
+        : Promise.resolve(null),
+    ]);
 
     if (!updatedMessage) {
       return c.json(
@@ -551,9 +602,6 @@ export const editMessage = async (c: Context) => {
     if (io) {
       io.to(conversationId).emit("messageUpdated", updatedMessage);
 
-      const conversation = await Conversation.findById(conversationId).select(
-        "participants"
-      );
       emitConversationActivity(io, conversation?.participants ?? [], {
         conversationId,
         type: "edit",
@@ -588,9 +636,16 @@ export const deleteMessage = async (c: Context) => {
     // could push their own id onto ANY message's deletedFor (a "for-me"
     // delete, silently succeeding with 200) regardless of whether they have
     // any relationship to that conversation at all.
-    const conversation = await Conversation.findById(conversationId).select(
-      "participants"
-    );
+    //
+    // Both reads key off request params, so they're issued together; the
+    // checks still run in the original order (conversation 404/403 first)
+    // and nothing is mutated until they all pass. messageId comes from the
+    // body, so the message read's failure (e.g. a value that passes isValid
+    // but not the query cast) only surfaces after those checks.
+    const [conversation, readMessage] = await Promise.all([
+      Conversation.findById(conversationId).select("participants"),
+      deferFailure(Message.findById(messageId)),
+    ]);
     if (!conversation) return c.json({ error: "Conversation not found" }, 404);
     const isParticipant = conversation.participants?.some(
       (p) => p?.toString() === userId?.toString()
@@ -602,7 +657,7 @@ export const deleteMessage = async (c: Context) => {
       );
     }
 
-    const message = await Message.findById(messageId);
+    const message = readMessage();
     if (!message) {
       return c.json({ error: "Message not found" }, 404);
     }
@@ -640,10 +695,8 @@ export const deleteMessage = async (c: Context) => {
           type: "for-everyone",
         });
 
-        const conversation = await Conversation.findById(conversationId).select(
-          "participants"
-        );
-        emitConversationActivity(io, conversation?.participants ?? [], {
+        // Reuses the participants read at the top of this handler.
+        emitConversationActivity(io, conversation.participants ?? [], {
           conversationId,
           type: "delete",
           messageId: messageId.toString(),
@@ -1445,9 +1498,12 @@ export const markConversationRead = async (c: Context) => {
     return c.json({ error: "Invalid ID format" }, 400);
 
   try {
-    const conversation = await Conversation.findById(conversationId).select(
-      "participants"
-    );
+    // The latest-message read only needs the route param, so it runs
+    // alongside the participant check; the write still waits for the check.
+    const [conversation, latestMessage] = await Promise.all([
+      Conversation.findById(conversationId).select("participants"),
+      Message.findOne({ conversationId }).sort({ createdAt: -1 }).select("_id"),
+    ]);
     if (!conversation) {
       return c.json({ error: "Conversation not found" }, 404);
     }
@@ -1461,10 +1517,6 @@ export const markConversationRead = async (c: Context) => {
         403
       );
     }
-
-    const latestMessage = await Message.findOne({ conversationId })
-      .sort({ createdAt: -1 })
-      .select("_id");
 
     await ConversationReadStatus.findOneAndUpdate(
       { user: userId, conversation: conversationId },
@@ -1516,9 +1568,12 @@ export const markConversationDelivered = async (c: Context) => {
     return c.json({ error: "Invalid ID format" }, 400);
 
   try {
-    const conversation = await Conversation.findById(conversationId).select(
-      "participants"
-    );
+    // Same shape as markConversationRead: the latest-message read runs
+    // alongside the participant check; the write still waits for it.
+    const [conversation, latestMessage] = await Promise.all([
+      Conversation.findById(conversationId).select("participants"),
+      Message.findOne({ conversationId }).sort({ createdAt: -1 }).select("_id"),
+    ]);
     if (!conversation) return c.json({ error: "Conversation not found" }, 404);
 
     const isParticipant = conversation.participants?.some(
@@ -1526,10 +1581,6 @@ export const markConversationDelivered = async (c: Context) => {
     );
     if (!isParticipant)
       return c.json({ error: "Not a participant" }, 403);
-
-    const latestMessage = await Message.findOne({ conversationId })
-      .sort({ createdAt: -1 })
-      .select("_id");
 
     const now = new Date();
     await ConversationReadStatus.findOneAndUpdate(
@@ -1819,7 +1870,13 @@ export const toggleReaction = async (c: Context) => {
     // any authenticated user could toggle their own reaction on a DM
     // message belonging to a conversation they have no part in, polluting
     // its reactions for whoever the real participants are.
-    const conversation = await Conversation.findById(channelId).select("participants");
+    //
+    // Both reads key off request params, so they're issued together; the
+    // checks still run in the original order before anything is written.
+    const [conversation, message] = await Promise.all([
+      Conversation.findById(channelId).select("participants"),
+      Message.findById(messageId),
+    ]);
     if (!conversation) return c.json({ error: "Conversation not found" }, 404);
     const isConversationParticipant = conversation.participants?.some(
       (p) => p?.toString() === userId?.toString()
@@ -1831,7 +1888,6 @@ export const toggleReaction = async (c: Context) => {
       );
     }
 
-    const message = await Message.findById(messageId);
     if (!message) return c.json({ error: "Message not found" }, 404);
     if (message.conversationId?.toString() !== channelId) {
       return c.json({ error: "Message not found" }, 404);
