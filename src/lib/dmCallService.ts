@@ -31,12 +31,42 @@ import { emitConversationActivity } from "../controllers/dmController.ts";
 
 const CALL_RING_TIMEOUT_MS = 45_000;
 
+// Every handler below answers an optional Socket.IO acknowledgement. Old
+// clients never pass one (ack stays undefined, nothing changes for them);
+// current ones use it to retry call:end until the server has actually
+// processed it — see the "call:end silently never arrived" note on endCall.
+export type CallAck = (res: Record<string, unknown>) => void;
+
 // callId -> ring-timeout handle. In-memory, single-process — same tier as
-// server.ts's own onlineUsers/joinedRooms/voiceConsent maps; a server
-// restart mid-ring drops the timer along with every other live socket
-// state, and the DMCall document is simply left in "ringing" (a rare,
-// cosmetically-stale row, not a functional problem — nothing polls it).
+// server.ts's own onlineUsers/joinedRooms/voiceConsent maps. A restart
+// mid-ring drops the timer, and that row used to stay "ringing" forever —
+// NOT cosmetic: inviteCall's busy check matches it, so neither person could
+// call or be called again until someone edited the database. The reaper at
+// the bottom of this file now finalizes any ring that outlived its timeout.
 const callTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+// A ringing call is only ever "stale" once it is past its own timeout by this
+// margin — the margin keeps the reaper from racing a live ring timer that is
+// about to fire on another instance.
+const STALE_RING_SLACK_MS = 15_000;
+// How long an ACCEPTED call may have nobody at all in its room before it is
+// declared dead. Covers the reconnect + call:sync window after a backend
+// restart, when every socket reconnects and rejoins within a few seconds.
+const ORPHANED_CALL_GRACE_MS = 30_000;
+// Rows this far gone are settled SILENTLY — status only, no call-log message,
+// no missed-call push, no events. The first deploy of the reaper finds every
+// row every past restart ever stranded; settling those "loudly" would post a
+// fresh "Missed call" into old conversations and push notifications about
+// calls from weeks ago (and give an orphaned call a duration of days).
+const SILENT_RING_AFTER_MS = 5 * 60_000;
+const SILENT_ORPHAN_AFTER_MS = 6 * 60 * 60_000;
+const RESUME_TTL_SECONDS = 120;
+function resumedKey(callId: string) {
+  return `dmcall:resumed:${callId}`;
+}
+function orphanKey(callId: string) {
+  return `dmcall:orphan:${callId}`;
+}
 
 // callId -> set of userIds who've confirmed their OWN local media is ready,
 // held in Redis (not a local Map) — the caller's and callee's sockets can
@@ -79,6 +109,49 @@ function clearCallTimer(callId: string) {
  * the separate in-memory onlineUsers presence map from this module. */
 function hasConnectedSocket(io: Server, userId: string): boolean {
   return (io.sockets.adapter.rooms.get(userId)?.size ?? 0) > 0;
+}
+
+// Which users have a socket in `roomId` right now, across EVERY backend
+// instance — fetchSockets() goes through the Redis adapter, whereas
+// io.sockets.adapter.rooms only knows this instance's sockets. Falls back to
+// the local view if the cluster query fails, so a Redis hiccup degrades to
+// the old single-instance behavior instead of throwing.
+export async function userIdsInRoom(io: Server, roomId: string): Promise<Set<string>> {
+  try {
+    const sockets = await io.in(roomId).fetchSockets();
+    return new Set(sockets.map((s) => String(s.data?.userId ?? "")).filter(Boolean));
+  } catch {
+    const ids = new Set<string>();
+    for (const sid of io.sockets.adapter.rooms.get(roomId) ?? []) {
+      const uid = io.sockets.sockets.get(sid)?.data?.userId;
+      if (uid) ids.add(String(uid));
+    }
+    return ids;
+  }
+}
+
+/**
+ * Records whether `key`'s room is empty and, once it has been empty for at
+ * least `graceMs`, returns WHEN it was first seen empty (else null). The
+ * first empty observation only starts the clock; any non-empty observation
+ * resets it. Shared through Redis so every instance's reaper agrees on when
+ * the clock started. Never reports "dead" if Redis is unavailable — a false
+ * "alive" costs one more sweep, a false "dead" hangs up on people.
+ */
+export async function emptySince(key: string, isEmpty: boolean, graceMs: number): Promise<number | null> {
+  try {
+    if (!isEmpty) {
+      await redis.del(key);
+      return null;
+    }
+    const now = Date.now();
+    const started = await redis.set(key, String(now), "EX", 3600, "NX");
+    if (started === "OK") return null;
+    const since = Number(await redis.get(key));
+    return Number.isFinite(since) && now - since >= graceMs ? since : null;
+  } catch {
+    return null;
+  }
 }
 
 async function createCallLogMessage(
@@ -255,7 +328,7 @@ export async function inviteCall(
     // that hasn't yet replicated a just-written status: "ended" from the
     // other party's hangup moments earlier. That stale read was surfacing as
     // "you're on another call" immediately after a call had genuinely ended.
-    const busy = await DMCall.exists({
+    const blocking = await DMCall.find({
       status: { $in: ["ringing", "accepted"] },
       $or: [
         { caller: callerId },
@@ -264,6 +337,14 @@ export async function inviteCall(
         { callee: calleeId },
       ],
     }).read("primary");
+    // A row left behind by a backend restart, a crashed instance or a
+    // missed disconnect would otherwise report "busy" forever. Settle any
+    // provably dead one right here instead of making the user wait for the
+    // next reaper sweep — only genuinely live calls still count as busy.
+    let busy = false;
+    for (const existing of blocking) {
+      if (!(await reapIfStale(io, existing))) busy = true;
+    }
     if (busy) {
       socket.emit("call:error", { reason: "busy" });
       return;
@@ -298,20 +379,8 @@ export async function inviteCall(
     void notifyIncomingCall(io, callId, conversationId, callerId, calleeId, caller.name, type);
 
     const timer = setTimeout(() => {
-      void (async () => {
-        callTimers.delete(callId);
-        const stillRinging = await DMCall.findOneAndUpdate(
-          { _id: callId, status: "ringing" },
-          { status: "missed", endedAt: new Date() },
-          { new: true },
-        );
-        // Already accepted/rejected/cancelled by the time this fired.
-        if (!stillRinging) return;
-        io.to(callerId).emit("call:missed", { callId, reason: "no_answer" });
-        io.to(calleeId).emit("call:timeout", { callId });
-        await createCallLogMessage(io, stillRinging, "missed");
-        await notifyMissedCall(io, callId, conversationId, callerId, calleeId, type);
-      })().catch((err) => console.error("call ring-timeout error:", err));
+      callTimers.delete(callId);
+      finalizeMissedRing(io, callId).catch((err) => console.error("call ring-timeout error:", err));
     }, CALL_RING_TIMEOUT_MS);
     callTimers.set(callId, timer);
   } catch (err) {
@@ -320,23 +389,84 @@ export async function inviteCall(
   }
 }
 
+// The ring timeout's outcome, shared by the in-memory timer above and by the
+// reaper (for a ring whose timer died with the instance that set it). The
+// "ringing" filter makes it idempotent: whichever runs second finds nothing.
+async function finalizeMissedRing(io: Server, callId: string, { silent = false } = {}): Promise<boolean> {
+  clearCallTimer(callId);
+  const call = await DMCall.findOneAndUpdate(
+    { _id: callId, status: "ringing" },
+    { status: "missed", endedAt: new Date() },
+    { new: true },
+  );
+  // Already accepted/rejected/cancelled by the time this ran.
+  if (!call) return false;
+  if (silent) return true;
+  const callerId = call.caller.toString();
+  const calleeId = call.callee.toString();
+  io.to(callerId).emit("call:missed", { callId, reason: "no_answer" });
+  io.to(calleeId).emit("call:timeout", { callId });
+  await createCallLogMessage(io, call, "missed");
+  await notifyMissedCall(io, callId, call.conversationId.toString(), callerId, calleeId, call.type);
+  return true;
+}
+
+/**
+ * Settles `call` if it is provably dead and reports whether it did:
+ *  - ringing past its own timeout (the timer died with its instance);
+ *  - accepted, but with nobody in its room for ORPHANED_CALL_GRACE_MS —
+ *    a call no client is carrying any more (backend restart, crash).
+ * A call with even one party still in the room is left alone: the
+ * per-party disconnect grace and the clients' own connection-loss timeout
+ * own that case.
+ */
+async function reapIfStale(io: Server, call: IDMCall): Promise<boolean> {
+  const callId = call._id.toString();
+  if (call.status === "ringing") {
+    const age = Date.now() - new Date(call.startedAt).getTime();
+    if (age < CALL_RING_TIMEOUT_MS + STALE_RING_SLACK_MS) return false;
+    await finalizeMissedRing(io, callId, { silent: age > SILENT_RING_AFTER_MS });
+    return true;
+  }
+  if (call.status !== "accepted") return true;
+  const present = await userIdsInRoom(io, callId);
+  const parties = [call.caller.toString(), call.callee.toString()];
+  const empty = !parties.some((p) => present.has(p));
+  const since = await emptySince(orphanKey(callId), empty, ORPHANED_CALL_GRACE_MS);
+  if (since === null) return false;
+  const connectedAt = new Date(call.connectedAt ?? call.startedAt).getTime();
+  const silent = Date.now() - connectedAt > SILENT_ORPHAN_AFTER_MS;
+  console.log(`[dmCall] reaping orphaned accepted call ${callId} (nobody in its room${silent ? ", silently" : ""})`);
+  // Dated from when the room was first seen empty, so the call-log
+  // duration reflects when the call actually died, not when it was noticed.
+  await endAcceptedCallNow(io, callId, { endedAt: new Date(since), silent });
+  return true;
+}
+
 export async function acceptCall(
   io: Server,
   socket: Socket,
   userId: string,
   data: { callId?: string },
+  ack?: CallAck,
 ): Promise<void> {
   const callId = data?.callId;
-  if (!callId || !mongoose.Types.ObjectId.isValid(callId)) return;
+  if (!callId || !mongoose.Types.ObjectId.isValid(callId)) {
+    ack?.({ ok: false, reason: "invalid_request" });
+    return;
+  }
 
   try {
     const call = await DMCall.findOneAndUpdate(
       { _id: callId, callee: userId, status: "ringing" },
-      { status: "accepted", connectedAt: new Date() },
+      { status: "accepted", connectedAt: new Date(), calleeSocketId: socket.id },
       { new: true },
     );
     if (!call) {
-      socket.emit("call:error", { reason: "not_found" });
+      // Carries the callId so a client can tell this apart from an error
+      // about some other call; the ack below is what current clients use.
+      socket.emit("call:error", { reason: "not_found", callId });
+      ack?.({ ok: false, reason: "not_found" });
       return;
     }
     clearCallTimer(callId);
@@ -344,20 +474,31 @@ export async function acceptCall(
     // Only the ONE socket that placed the call joins — not every tab/device
     // the caller has open (see DMCall.callerSocketId's own comment) — and
     // likewise only this specific callee socket, not all of the callee's.
-    const callerSocket = io.sockets.sockets.get(call.callerSocketId);
-    callerSocket?.join(callId);
+    //
+    // io.in(socketId).socketsJoin() rather than io.sockets.sockets.get(id):
+    // the latter only sees sockets connected to THIS instance. With the Redis
+    // adapter, a caller connected to another replica was silently never
+    // joined to the room, so it never received call:accepted and sat on
+    // "Calling…" while the callee sat alone in an "active" call.
+    io.in(call.callerSocketId).socketsJoin(callId);
     socket.join(callId);
     console.log(
-      `[dmCall] acceptCall callId=${callId} callerSocketId=${call.callerSocketId} callerSocketFound=${!!callerSocket} calleeSocketId=${socket.id}`,
+      `[dmCall] acceptCall callId=${callId} callerSocketId=${call.callerSocketId} calleeSocketId=${socket.id}`,
     );
 
     // Any OTHER tabs/devices the callee has open were also rung — tell them
     // this call was answered elsewhere so their incoming-call UI closes.
     io.to(call.callee.toString()).except(socket.id).emit("call:answered-elsewhere", { callId });
 
-    io.to(callId).emit("call:accepted", { callId });
+    // Addressed to the two sockets directly instead of to the room, so it
+    // cannot race the cross-instance socketsJoin above. A caller whose
+    // socket happens to be mid-reconnect misses this, and picks the accepted
+    // state up from call:sync the moment it is back.
+    io.to(call.callerSocketId).to(socket.id).emit("call:accepted", { callId });
+    ack?.({ ok: true });
   } catch (err) {
     console.error("acceptCall error:", err);
+    ack?.({ ok: false, reason: "server_error" });
   }
 }
 
@@ -371,13 +512,29 @@ export async function mediaReady(
   console.log(`[dmCall] mediaReady called: callId=${callId} userId=${userId}`);
 
   try {
-    // Guards against re-emitting webrtc:user-joined (and thus a second,
-    // leaked RTCPeerConnection on the caller's side — handleUserJoined
-    // doesn't close an existing one before creating a new one) if this is
+    // Guards against re-emitting webrtc:user-joined (which makes the other
+    // side tear down and rebuild a perfectly good connection) if this is
     // ever called again after the pair is already complete (e.g. a
     // client-side reconnect re-running its ready effect).
     const alreadyTriggered = await redis.exists(mediaTriggeredKey(callId));
-    if (alreadyTriggered) return;
+    if (alreadyTriggered) {
+      // ...unless this user RESUMED the call (page reload / app relaunch,
+      // see syncCall). That client rebuilt its media from scratch and holds
+      // no peer connection at all, so the join signal has to run again,
+      // naming the resumer: the other side then replaces its dead
+      // connection and offers a fresh one.
+      const resumed = await redis.srem(resumedKey(callId), userId);
+      if (!resumed) return;
+      const call = await DMCall.findOne({ _id: callId, status: "accepted" })
+        .select("caller callee")
+        .read("primary")
+        .lean();
+      if (!call) return;
+      if (call.caller.toString() !== userId && call.callee.toString() !== userId) return;
+      console.log(`[dmCall] mediaReady: ${userId} resumed call ${callId} — re-announcing`);
+      io.to(callId).emit("webrtc:user-joined", { userId });
+      return;
+    }
 
     // Forced to the primary for the same reason as inviteCall's busy check
     // above: media-ready fires within ~1s of acceptCall's status write, well
@@ -430,9 +587,13 @@ export async function rejectCall(
   io: Server,
   userId: string,
   data: { callId?: string },
+  ack?: CallAck,
 ): Promise<void> {
   const callId = data?.callId;
-  if (!callId || !mongoose.Types.ObjectId.isValid(callId)) return;
+  if (!callId || !mongoose.Types.ObjectId.isValid(callId)) {
+    ack?.({ ok: false });
+    return;
+  }
 
   try {
     const call = await DMCall.findOneAndUpdate(
@@ -440,12 +601,16 @@ export async function rejectCall(
       { status: "rejected", endedAt: new Date() },
       { new: true },
     );
+    // Already settled (a retry, or it timed out) — still a success from the
+    // client's point of view: the call is no longer ringing either way.
+    ack?.({ ok: true });
     if (!call) return;
     clearCallTimer(callId);
     io.to(call.caller.toString()).emit("call:rejected", { callId });
     await createCallLogMessage(io, call, "rejected");
   } catch (err) {
     console.error("rejectCall error:", err);
+    ack?.({ ok: false });
   }
 }
 
@@ -453,9 +618,13 @@ export async function cancelCall(
   io: Server,
   userId: string,
   data: { callId?: string },
+  ack?: CallAck,
 ): Promise<void> {
   const callId = data?.callId;
-  if (!callId || !mongoose.Types.ObjectId.isValid(callId)) return;
+  if (!callId || !mongoose.Types.ObjectId.isValid(callId)) {
+    ack?.({ ok: false });
+    return;
+  }
 
   try {
     const call = await DMCall.findOneAndUpdate(
@@ -463,61 +632,203 @@ export async function cancelCall(
       { status: "cancelled", endedAt: new Date() },
       { new: true },
     );
+    ack?.({ ok: true });
     if (!call) return;
     clearCallTimer(callId);
     io.to(call.callee.toString()).emit("call:cancelled", { callId });
     await createCallLogMessage(io, call, "cancelled");
   } catch (err) {
     console.error("cancelCall error:", err);
+    ack?.({ ok: false });
   }
 }
 
+// call:end used to be fire-and-forget on both clients: the hanging-up user's
+// UI showed "Call ended" at once, and if the emit never reached the server
+// (a half-dead socket that still reads as connected) the other person sat on
+// a live call screen indefinitely. Clients now retry until this acks.
 export async function endCall(
   io: Server,
   userId: string,
   data: { callId?: string },
+  ack?: CallAck,
 ): Promise<void> {
   const callId = data?.callId;
-  if (!callId || !mongoose.Types.ObjectId.isValid(callId)) return;
+  if (!callId || !mongoose.Types.ObjectId.isValid(callId)) {
+    ack?.({ ok: false });
+    return;
+  }
 
   try {
-    const call = await DMCall.findOne({ _id: callId, status: "accepted" });
+    const call = await DMCall.findOneAndUpdate(
+      {
+        _id: callId,
+        status: "accepted",
+        $or: [{ caller: userId }, { callee: userId }],
+      },
+      { status: "ended", endedAt: new Date() },
+      { new: true },
+    );
+    // Not found = already ended (by this very request's earlier attempt, the
+    // peer, or the reaper). Ack it so the client stops retrying.
+    ack?.({ ok: true });
     if (!call) return;
-    if (call.caller.toString() !== userId && call.callee.toString() !== userId) return;
-
-    const endedAt = new Date();
-    call.status = "ended";
-    call.endedAt = endedAt;
-    await call.save();
-
-    io.to(callId).emit("call:ended", { callId });
-    io.socketsLeave(callId);
-    await redis.del(mediaReadyKey(callId));
-    await redis.del(mediaTriggeredKey(callId));
-
-    const durationSeconds = call.connectedAt
-      ? Math.max(0, Math.round((endedAt.getTime() - call.connectedAt.getTime()) / 1000))
-      : 0;
-    await createCallLogMessage(io, call, "completed", durationSeconds);
+    await finishEndedCall(io, call);
   } catch (err) {
     console.error("endCall error:", err);
+    ack?.({ ok: false });
   }
 }
 
-// Called from server.ts's disconnect handler. Without this, a call left
-// "ringing" or "accepted" when a socket drops (app crash, force-quit,
-// network loss — anything short of the normal reject/cancel/end socket
-// events) stays stuck in that status forever, and inviteCall's busy check
-// matches ANY in-progress call for either party, so every future call
-// attempt between that pair permanently fails with "they're on another
-// call" even once the other side is genuinely offline. This was a
-// confirmed real gap: no disconnect cleanup existed for DM calls at all
-// (unlike voice channels' endVoiceSessionIfEmpty and group calls'
-// leaveGroupCallOnDisconnect, both already wired in server.ts).
-//
-// Only runs once this was the user's LAST connected socket — a call still
-// active on another of their devices/tabs shouldn't be torn down just
-// because one of them disconnected.
+// Everything that happens once a call has been flipped to "ended" — shared by
+// a normal hangup, the disconnect grace expiring, and the reaper.
+async function finishEndedCall(io: Server, call: IDMCall): Promise<void> {
+  const callId = call._id.toString();
+  clearCallTimer(callId);
+  // Also to both users' personal rooms, not just the call room: a socket
+  // that reconnected and has not rejoined the call room yet (or a client too
+  // old to know how) would otherwise never learn the call is over, and keep
+  // a dead call screen up. Clients ignore an ended event for a callId other
+  // than their own, so other tabs/devices are unaffected.
+  io.to(callId).to(call.caller.toString()).to(call.callee.toString()).emit("call:ended", { callId });
+  io.in(callId).socketsLeave(callId);
+  await redis.del(mediaReadyKey(callId), mediaTriggeredKey(callId), resumedKey(callId), orphanKey(callId));
+
+  const endedAt = call.endedAt ? new Date(call.endedAt) : new Date();
+  const durationSeconds = call.connectedAt
+    ? Math.max(0, Math.round((endedAt.getTime() - new Date(call.connectedAt).getTime()) / 1000))
+    : 0;
+  await createCallLogMessage(io, call, "completed", durationSeconds);
+}
+
+/**
+ * call:sync — the resync handshake every current client sends whenever its
+ * socket connects (first connect, every reconnect, app launch from a push).
+ * Socket.IO never replays events a socket missed while it was away, and a
+ * NEW socket id is in none of the old one's rooms, so without this:
+ *  - a callee whose socket was down when call:incoming fired (the app was
+ *    backgrounded, or opened by tapping the incoming-call push) never saw
+ *    the ring at all and could not answer;
+ *  - a mid-call reconnect left that side outside the call room, where the
+ *    relay drops all of its signaling (so no ICE restart could ever reach
+ *    the peer) and call:ended never reached it;
+ *  - an accept / hangup that landed while a side was disconnected was never
+ *    reflected on that side.
+ *
+ * With `callId` (the client believes it is in that call): rejoins the room
+ * and repoints the stored socket id when the call is live, and reports the
+ * call's status either way so the client can settle.
+ * Without one (the client is idle): reports a call still ringing for this
+ * user, or RESUMES an accepted call this user is no longer carrying on any
+ * socket — a page reload or app relaunch mid-call — instead of letting the
+ * disconnect grace hang up on the peer.
+ */
+export async function syncCall(
+  io: Server,
+  socket: Socket,
+  userId: string,
+  data: { callId?: string },
+  ack?: CallAck,
+): Promise<void> {
+  if (typeof ack !== "function") return;
+  try {
+    const callId = data?.callId;
+    if (callId && mongoose.Types.ObjectId.isValid(callId)) {
+      const call = await DMCall.findById(callId).read("primary");
+      const isCaller = call?.caller.toString() === userId;
+      if (!call || (!isCaller && call.callee.toString() !== userId)) {
+        ack({ status: "gone" });
+        return;
+      }
+      if (call.status === "accepted") {
+        await rejoinAcceptedCall(socket, userId, call);
+        ack({ status: "accepted" });
+        return;
+      }
+      if (call.status === "ringing" && isCaller) {
+        // The caller's socket changed while ringing — point the call at the
+        // new one, or acceptCall would join (and notify) a dead socket.
+        await DMCall.updateOne({ _id: callId, status: "ringing" }, { callerSocketId: socket.id });
+      }
+      ack({ status: call.status });
+      return;
+    }
+
+    const ringing = await DMCall.findOne({
+      callee: userId,
+      status: "ringing",
+      startedAt: { $gt: new Date(Date.now() - CALL_RING_TIMEOUT_MS) },
+    })
+      .sort({ startedAt: -1 })
+      .read("primary");
+    if (ringing) {
+      const caller = await User.findById(ringing.caller).select("name profilePic").lean();
+      ack({
+        incoming: {
+          callId: ringing._id.toString(),
+          conversationId: ringing.conversationId.toString(),
+          type: ringing.type,
+          caller: {
+            id: ringing.caller.toString(),
+            name: caller?.name ?? "Someone",
+            profilePic: caller?.profilePic,
+          },
+        },
+      });
+      return;
+    }
+
+    const accepted = await DMCall.findOne({
+      status: "accepted",
+      $or: [{ caller: userId }, { callee: userId }],
+    }).read("primary");
+    if (accepted) {
+      const acceptedId = accepted._id.toString();
+      // Still carried by another of this user's tabs/devices — that one owns
+      // the call; this fresh client must not grab it.
+      if (!(await userIdsInRoom(io, acceptedId)).has(userId)) {
+        const isCaller = accepted.caller.toString() === userId;
+        const peerId = (isCaller ? accepted.callee : accepted.caller).toString();
+        const peer = await User.findById(peerId).select("name profilePic").lean();
+        await rejoinAcceptedCall(socket, userId, accepted);
+        // Consumed by mediaReady above once this client's media is up.
+        await redis.sadd(resumedKey(acceptedId), userId);
+        await redis.expire(resumedKey(acceptedId), RESUME_TTL_SECONDS);
+        ack({
+          resumed: {
+            callId: acceptedId,
+            conversationId: accepted.conversationId.toString(),
+            type: accepted.type,
+            peer: { id: peerId, name: peer?.name ?? "Someone", profilePic: peer?.profilePic },
+            connectedAt: accepted.connectedAt ? new Date(accepted.connectedAt).getTime() : Date.now(),
+          },
+        });
+        return;
+      }
+    }
+    ack({});
+  } catch (err) {
+    console.error("syncCall error:", err);
+    ack({ error: true });
+  }
+}
+
+async function rejoinAcceptedCall(socket: Socket, userId: string, call: IDMCall): Promise<void> {
+  const callId = call._id.toString();
+  socket.join(callId);
+  const field = call.caller.toString() === userId ? "callerSocketId" : "calleeSocketId";
+  await DMCall.updateOne({ _id: call._id, status: "accepted" }, { [field]: socket.id });
+  // This instance's pending teardown for the dropped socket, if it is here;
+  // one on another instance re-checks room membership before acting anyway.
+  const graceKey = `${callId}:${userId}`;
+  const timer = disconnectGraceTimers.get(graceKey);
+  if (timer) {
+    clearTimeout(timer);
+    disconnectGraceTimers.delete(graceKey);
+  }
+  await redis.del(orphanKey(callId));
+}
+
 // A dropped socket is NOT proof the user left the call. Android backgrounds
 // the app — and can suspend its networking — for a system consent dialog, a
 // notification-shade pull, an incoming phone call, or Doze, any of which can
@@ -526,12 +837,16 @@ export async function endCall(
 // down live calls, most reproducibly when a peer started a SCREEN SHARE:
 // Android's MediaProjection consent dialog is a separate system activity that
 // always backgrounds the sharer, the client's own AppState handler then POSTs
-// /presence/offline, and that endpoint force-disconnects the socket
-// (io.in(userId).disconnectSockets(true)) — landing us straight here and
-// emitting call:ended to the peer. The client side of that is fixed too
-// (socketManager.setCallActive suppresses the beacon mid-call), but this
-// grace window is the defence-in-depth that also covers real network blips.
+// /presence/offline, and that endpoint force-disconnects the socket — landing
+// us straight here and emitting call:ended to the peer. The client side of
+// that is fixed too (socketManager.setCallActive suppresses the beacon
+// mid-call), but this grace window is the defence-in-depth that also covers
+// real network blips. A client that reconnects inside it rejoins the call
+// room via call:sync, which is exactly what the expiry check looks for.
 const ACCEPTED_CALL_DISCONNECT_GRACE_MS = 15_000;
+// Same idea for the CALLER of a still-ringing call: a blip while "Calling…"
+// is on screen must not cancel the ring out from under the callee.
+const RINGING_CALLER_DISCONNECT_GRACE_MS = 10_000;
 const disconnectGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 // io.sockets.adapter.rooms is LOCAL to this instance, but server.ts installs
@@ -547,26 +862,27 @@ async function hasConnectedSocketAnywhere(io: Server, userId: string): Promise<b
   }
 }
 
-async function endAcceptedCallNow(io: Server, callId: string): Promise<void> {
+async function endAcceptedCallNow(
+  io: Server,
+  callId: string,
+  { endedAt = new Date(), silent = false }: { endedAt?: Date; silent?: boolean } = {},
+): Promise<void> {
   // Re-read under the "accepted" filter: the call may have ended normally
   // (hangup/reject) during the grace window, in which case there is nothing
   // to do and definitely no second call-log entry to write.
   const call = await DMCall.findOneAndUpdate(
     { _id: callId, status: "accepted" },
-    { status: "ended", endedAt: new Date() },
+    { status: "ended", endedAt },
     { new: true },
   );
   if (!call) return;
-
-  clearCallTimer(callId);
-  io.to(callId).emit("call:ended", { callId });
-  io.socketsLeave(callId);
-  await redis.del(mediaReadyKey(callId));
-  await redis.del(mediaTriggeredKey(callId));
-  const durationSeconds = call.connectedAt
-    ? Math.max(0, Math.round(((call.endedAt as Date).getTime() - call.connectedAt.getTime()) / 1000))
-    : 0;
-  await createCallLogMessage(io, call, "completed", durationSeconds);
+  if (silent) {
+    clearCallTimer(callId);
+    io.in(callId).socketsLeave(callId);
+    await redis.del(mediaReadyKey(callId), mediaTriggeredKey(callId), resumedKey(callId), orphanKey(callId));
+    return;
+  }
+  await finishEndedCall(io, call);
 }
 
 function scheduleAcceptedCallTeardown(io: Server, callId: string, userId: string): void {
@@ -579,8 +895,18 @@ function scheduleAcceptedCallTeardown(io: Server, callId: string, userId: string
   const timer = setTimeout(() => {
     disconnectGraceTimers.delete(key);
     void (async () => {
+      if ((await userIdsInRoom(io, callId)).has(userId)) {
+        console.log(`[dmCall] ${userId} rejoined call ${callId} within grace — leaving it alone`);
+        return;
+      }
+      // Back online but NOT in the call room: a client that predates
+      // call:sync and so cannot rejoin. Its peer connection usually survived
+      // the blip, and call:ended now also reaches it through its personal
+      // room, so keep the call — ending it here would hang up a working
+      // call. If the media really is gone, the peer's own connection-loss
+      // timeout ends it.
       if (await hasConnectedSocketAnywhere(io, userId)) {
-        console.log(`[dmCall] ${userId} reconnected within grace — leaving call ${callId} alone`);
+        console.log(`[dmCall] ${userId} reconnected (not rejoined) within grace — leaving call ${callId} alone`);
         return;
       }
       console.log(`[dmCall] ${userId} still gone after grace — ending call ${callId}`);
@@ -590,9 +916,36 @@ function scheduleAcceptedCallTeardown(io: Server, callId: string, userId: string
   disconnectGraceTimers.set(key, timer);
 }
 
-export async function endDMCallsOnDisconnect(io: Server, userId: string): Promise<void> {
-  if (hasConnectedSocket(io, userId)) return;
+function scheduleRingingCallerTeardown(io: Server, callId: string, socketId: string): void {
+  const key = `${callId}:ring:${socketId}`;
+  if (disconnectGraceTimers.has(key)) return;
+  const timer = setTimeout(() => {
+    disconnectGraceTimers.delete(key);
+    void (async () => {
+      // Still ringing AND still pointing at the socket that dropped — a
+      // reconnect inside the grace repointed callerSocketId via call:sync.
+      const call = await DMCall.findOneAndUpdate(
+        { _id: callId, status: "ringing", callerSocketId: socketId },
+        { status: "missed", endedAt: new Date() },
+        { new: true },
+      );
+      if (!call) return;
+      clearCallTimer(callId);
+      io.to(call.callee.toString()).emit("call:cancelled", { callId, reason: "offline" });
+      await createCallLogMessage(io, call, "missed");
+    })().catch((err) => console.error("ringing-call disconnect teardown error:", err));
+  }, RINGING_CALLER_DISCONNECT_GRACE_MS);
+  disconnectGraceTimers.set(key, timer);
+}
 
+// Called from server.ts's disconnect handler with the socket that dropped.
+// Decided per SOCKET, not per user: what matters is whether the socket that
+// was carrying (or placing) the call is the one that went away. The old
+// per-user check got both directions wrong — a user with a second tab open
+// never had a dead call cleaned up at all, and a callee whose phone dropped
+// its socket mid-ring had the call marked missed instantly, so tapping the
+// incoming-call push a few seconds later found nothing to answer.
+export async function endDMCallsOnDisconnect(io: Server, userId: string, socketId?: string): Promise<void> {
   try {
     const calls = await DMCall.find({
       status: { $in: ["ringing", "accepted"] },
@@ -601,32 +954,71 @@ export async function endDMCallsOnDisconnect(io: Server, userId: string): Promis
 
     for (const call of calls) {
       const callId = call._id.toString();
-      const wasRinging = call.status === "ringing";
       const isCaller = call.caller.toString() === userId;
-      const otherPartyId = (isCaller ? call.callee : call.caller).toString();
 
-      // An ACCEPTED call gets the reconnect grace window. A still-RINGING one
-      // is torn down immediately as before: nobody is mid-conversation, and
-      // leaving a phantom ring for 15s is worse than cancelling it promptly.
-      if (!wasRinging) {
+      if (call.status === "accepted") {
+        const carrying = isCaller ? call.callerSocketId : call.calleeSocketId;
+        if (socketId && carrying) {
+          // Another of this user's tabs/devices closed — not the call's.
+          if (carrying !== socketId) continue;
+        } else if (hasConnectedSocket(io, userId)) {
+          // A row accepted before calleeSocketId existed: fall back to the
+          // old "only once the user's last socket is gone" rule.
+          continue;
+        }
         scheduleAcceptedCallTeardown(io, callId, userId);
         continue;
       }
 
-      clearCallTimer(callId);
-      call.status = "missed";
-      call.endedAt = new Date();
-      await call.save();
-
-      // The disconnecting party was either the caller (still ringing —
-      // the callee's incoming-call UI needs to close) or the callee
-      // (the caller sees a missed call, same as any other unanswered
-      // ring), so the event differs by role even though the outcome
-      // (call-log "missed") is the same either way.
-      io.to(otherPartyId).emit(isCaller ? "call:cancelled" : "call:missed", { callId, reason: "offline" });
-      await createCallLogMessage(io, call, "missed");
+      // Ringing. Only the CALLER's placing socket dropping matters. The
+      // callee is deliberately left ringing: the call still rings on their
+      // other devices, and the incoming-call push already sent can bring a
+      // backgrounded or closed app back inside the ring window, where
+      // call:sync re-shows the ring. The ring timeout settles it otherwise.
+      if (!isCaller) continue;
+      if (socketId && call.callerSocketId !== socketId) continue;
+      scheduleRingingCallerTeardown(io, callId, call.callerSocketId);
     }
   } catch (err) {
     console.error("endDMCallsOnDisconnect error:", err);
   }
+}
+
+// ── Stale-call reaper ──────────────────────────────────────────────────────
+// Every ring timer and disconnect grace timer above lives in ONE process's
+// memory. A deploy, crash or restart drops them, and the rows they would have
+// settled stay "ringing"/"accepted" forever — and every one of those makes
+// inviteCall answer "busy" for both people, permanently. This sweep settles
+// them from the database's side. Every step is a status-filtered
+// findOneAndUpdate, so running it on every instance at once is harmless.
+const REAPER_INTERVAL_MS = 30_000;
+let reaperTimer: ReturnType<typeof setInterval> | null = null;
+
+export async function reapStaleDMCalls(io: Server): Promise<void> {
+  const staleRings = await DMCall.find({
+    status: "ringing",
+    startedAt: { $lt: new Date(Date.now() - CALL_RING_TIMEOUT_MS - STALE_RING_SLACK_MS) },
+  })
+    .select("_id startedAt")
+    .limit(200)
+    .lean();
+  for (const { _id, startedAt } of staleRings) {
+    const silent = Date.now() - new Date(startedAt).getTime() > SILENT_RING_AFTER_MS;
+    await finalizeMissedRing(io, _id.toString(), { silent }).catch((err) =>
+      console.error("reaper: finalizeMissedRing error:", err),
+    );
+  }
+
+  const accepted = await DMCall.find({ status: "accepted" }).limit(500);
+  for (const call of accepted) {
+    await reapIfStale(io, call).catch((err) => console.error("reaper: reapIfStale error:", err));
+  }
+}
+
+export function startDMCallReaper(io: Server): void {
+  if (reaperTimer) return;
+  reaperTimer = setInterval(() => {
+    reapStaleDMCalls(io).catch((err) => console.error("DM call reaper error:", err));
+  }, REAPER_INTERVAL_MS);
+  reaperTimer.unref?.();
 }

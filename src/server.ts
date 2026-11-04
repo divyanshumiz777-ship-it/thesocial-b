@@ -35,13 +35,19 @@ import {
   cancelCall as cancelDMCall,
   endCall as endDMCall,
   mediaReady as mediaReadyDMCall,
+  syncCall as syncDMCall,
   endDMCallsOnDisconnect,
+  startDMCallReaper,
+  userIdsInRoom,
+  type CallAck,
 } from "./lib/dmCallService.ts";
 import {
   startOrJoinGroupCall,
   leaveGroupCall as leaveGroupCallService,
   leaveGroupCallOnDisconnect,
   groupCallMediaReady,
+  rejoinGroupCall,
+  startGroupCallReaper,
 } from "./lib/groupCallService.ts";
 import { isAdminEmail } from "./lib/admin.ts";
 import {
@@ -196,6 +202,12 @@ async function startServer() {
 
     setIoInstance(io);
 
+    // Settle DM/group calls whose in-memory ring/grace timers died with a
+    // previous process (deploy, crash) — otherwise they read as "busy" /
+    // "call in progress" forever. See each service's reaper comment.
+    startDMCallReaper(io);
+    startGroupCallReaper(io);
+
     // ── Socket.IO authentication middleware ───────────────────────────────────
     // Rejections are now logged server-side (they previously were not) —
     // this is the only place that can tell you WHY a given handshake was
@@ -288,6 +300,41 @@ async function startServer() {
         if (io.sockets.sockets.get(sid)?.data?.userId === userId) return true;
       }
       return false;
+    };
+
+    // A voice participant whose socket dropped gets this long to come back
+    // (webrtc:join with resume) before everyone else is told they left.
+    // Broadcasting webrtc:user-left immediately made every peer tear down
+    // its connection to them on any network blip — Socket.IO notices the old
+    // socket is gone BEFORE the client reconnects — so a two-second hiccup
+    // cut that user out of the call for everyone, permanently, while their
+    // own screen still showed them connected.
+    const VOICE_LEAVE_GRACE_MS = 10_000;
+    /** `${userId}:${channelId}` → pending webrtc:user-left broadcast */
+    const voiceLeaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    const cancelVoiceLeave = (userId: string, channelId: string) => {
+      const key = `${userId}:${channelId}`;
+      const timer = voiceLeaveTimers.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        voiceLeaveTimers.delete(key);
+      }
+    };
+    const scheduleVoiceLeave = (userId: string, channelId: string) => {
+      const key = `${userId}:${channelId}`;
+      if (voiceLeaveTimers.has(key)) return;
+      voiceLeaveTimers.set(
+        key,
+        setTimeout(() => {
+          voiceLeaveTimers.delete(key);
+          void (async () => {
+            // Cluster-wide: the reconnect may have landed on another instance.
+            if ((await userIdsInRoom(io, channelId)).has(userId)) return;
+            io.to(channelId).emit("webrtc:user-left", { userId });
+            await endVoiceSessionIfEmpty(channelId);
+          })().catch((err) => console.error("voice leave grace error:", err));
+        }, VOICE_LEAVE_GRACE_MS),
+      );
     };
 
     // ── Voice session lifecycle ─────────────────────────────────────────────
@@ -1093,7 +1140,12 @@ async function startServer() {
         // client-supplied userId would let a modified client impersonate
         // anyone in session participant tracking, notifications, and the
         // RAG-indexed transcript's speaker attribution.
-        async ({ channelId }: { channelId: string }) => {
+        //
+        // `resume` is set by a client re-sending this after its socket
+        // reconnected mid-call (see useWebRTC's reconnect handling). It is
+        // relayed so peers whose connection to this user is still healthy
+        // keep it instead of rebuilding it from scratch.
+        async ({ channelId, resume }: { channelId: string; resume?: boolean }) => {
           try {
             const { allowed, transcriptionEnabled } = await canJoinVoiceChannel(
               channelId,
@@ -1106,7 +1158,11 @@ async function startServer() {
             socket.join(channelId);
             joinedRooms.add(channelId);
             voiceRooms.add(channelId);
-            io.to(channelId).emit("webrtc:user-joined", { userId: connectedUserId });
+            cancelVoiceLeave(connectedUserId, channelId);
+            io.to(channelId).emit("webrtc:user-joined", {
+              userId: connectedUserId,
+              resume: !!resume,
+            });
             const sessionId = await startOrJoinVoiceSession(channelId, connectedUserId);
             // Told only to the joining socket (not broadcast) — this is how
             // a client learns which session its own captions belong to,
@@ -1137,6 +1193,7 @@ async function startServer() {
             socket.leave(channelId);
             joinedRooms.delete(channelId);
             voiceRooms.delete(channelId);
+            cancelVoiceLeave(connectedUserId, channelId);
             io.to(channelId).emit("webrtc:user-left", { userId: connectedUserId });
             await endVoiceSessionIfEmpty(channelId);
           } catch {
@@ -1338,26 +1395,36 @@ async function startServer() {
       // module puts exactly the two right sockets in a room named by the
       // callId; from there the EXISTING webrtc:offer/answer/ice-candidate
       // handlers above carry the actual peer connection, unchanged.
+      // The trailing `ack` is an optional Socket.IO acknowledgement — current
+      // clients pass one to retry until the server has really processed the
+      // event; older clients don't, and behave exactly as before.
+      const asAck = (ack: unknown) => (typeof ack === "function" ? (ack as CallAck) : undefined);
       socket.on("call:invite", (data) => {
         void inviteDMCall(io, socket, connectedUserId, data);
       });
-      socket.on("call:accept", (data) => {
-        void acceptDMCall(io, socket, connectedUserId, data);
+      socket.on("call:accept", (data, ack) => {
+        void acceptDMCall(io, socket, connectedUserId, data, asAck(ack));
       });
-      socket.on("call:reject", (data) => {
-        void rejectDMCall(io, connectedUserId, data);
+      socket.on("call:reject", (data, ack) => {
+        void rejectDMCall(io, connectedUserId, data, asAck(ack));
       });
-      socket.on("call:cancel", (data) => {
-        void cancelDMCall(io, connectedUserId, data);
+      socket.on("call:cancel", (data, ack) => {
+        void cancelDMCall(io, connectedUserId, data, asAck(ack));
       });
-      socket.on("call:end", (data) => {
-        void endDMCall(io, connectedUserId, data);
+      socket.on("call:end", (data, ack) => {
+        void endDMCall(io, connectedUserId, data, asAck(ack));
       });
       // Each side reports readiness once ITS OWN getUserMedia() resolves —
       // see dmCallService.ts's mediaReady for why webrtc:user-joined waits
       // for both rather than firing immediately at accept time.
       socket.on("call:media-ready", (data) => {
         void mediaReadyDMCall(io, connectedUserId, data);
+      });
+      // Sent by every current client whenever its socket connects — the
+      // resync that lets a reconnect (or an app opened from the incoming-call
+      // push) pick a call back up. See dmCallService.ts's syncCall.
+      socket.on("call:sync", (data, ack) => {
+        void syncDMCall(io, socket, connectedUserId, data ?? {}, asAck(ack));
       });
 
       // ── Group DM voice/video calling ─────────────────────────────────────────
@@ -1372,9 +1439,17 @@ async function startServer() {
           if (groupCallId) joinedRooms.add(groupCallId);
         });
       });
-      socket.on("group-call:leave", (data: { groupCallId?: string }) => {
+      socket.on("group-call:leave", (data: { groupCallId?: string }, ack) => {
         if (data?.groupCallId) joinedRooms.delete(data.groupCallId);
-        void leaveGroupCallService(io, socket, connectedUserId, data);
+        void leaveGroupCallService(io, socket, connectedUserId, data, asAck(ack));
+      });
+      // A still-in-the-call client's socket reconnected — see
+      // groupCallService.ts's rejoinGroupCall. Tracked in joinedRooms just
+      // like group-call:start, so the NEXT drop is swept too.
+      socket.on("group-call:rejoin", (data: { groupCallId?: string }, ack) => {
+        void rejoinGroupCall(io, socket, connectedUserId, data, asAck(ack)).then((groupCallId) => {
+          if (groupCallId) joinedRooms.add(groupCallId);
+        });
       });
       // Emitted by a joiner once ITS OWN local media is ready — see
       // groupCallService.ts's groupCallMediaReady and this file's header
@@ -1435,7 +1510,7 @@ async function startServer() {
             // leaving it stuck forever and permanently blocking future calls
             // with a false "busy" — no-ops if the user has another connected
             // socket or no in-progress call at all.
-            void endDMCallsOnDisconnect(io, connectedUserId);
+            void endDMCallsOnDisconnect(io, connectedUserId, socket.id);
 
             // Clear any pending typing timeouts for this user
             for (const [key, handle] of typingTimeouts.entries()) {
@@ -1458,20 +1533,26 @@ async function startServer() {
               // an ICE restart against a socket that is never coming back.
               // Group calls already got this sweep (leaveGroupCallOnDisconnect
               // below); community voice channels were missed.
+              //
+              // ...but not immediately: see VOICE_LEAVE_GRACE_MS. The
+              // broadcast happens once the grace expires with no socket of
+              // this user back in the room.
               if (
                 voiceRooms.has(roomId) &&
                 !userHasSocketInRoom(connectedUserId, roomId)
               ) {
-                io.to(roomId).emit("webrtc:user-left", {
-                  userId: connectedUserId,
-                });
+                // The grace callback also ends the session if the room is
+                // empty by then — ending it now would throw away a live
+                // session (and its caption consent) over a blip.
+                scheduleVoiceLeave(connectedUserId, roomId);
+              } else {
+                // Best-effort: ends the voice session if this was the last
+                // participant in a Voice channel and they disconnected (tab
+                // close, crash, network drop) without an explicit
+                // webrtc:leave. No-ops for every non-voice room — it's just
+                // a findOneAndUpdate that matches nothing.
+                void endVoiceSessionIfEmpty(roomId);
               }
-              // Best-effort: ends the voice session if this was the last
-              // participant in a Voice channel and they disconnected (tab
-              // close, crash, network drop) without an explicit
-              // webrtc:leave. No-ops for every non-voice room — it's just a
-              // findOneAndUpdate that matches nothing.
-              void endVoiceSessionIfEmpty(roomId);
               // Same best-effort contract, for a group call this socket was
               // in — no-ops for every roomId that isn't a currently-active
               // GroupCall's id.

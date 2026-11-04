@@ -8,6 +8,33 @@ import {
   createNotification,
   sendNotificationViaSocket,
 } from "../controllers/notificationController.ts";
+import { emptySince, userIdsInRoom, type CallAck } from "./dmCallService.ts";
+import redis from "./redis.ts";
+
+// A dropped socket gets this long to come back (group-call:rejoin) before the
+// user is removed from the call. It used to be removed instantly, so any
+// network blip broadcast webrtc:user-left and every other participant tore
+// down their connection to that user — while that user's own screen still
+// showed an active call, now silently connected to nobody.
+const GROUP_CALL_DISCONNECT_GRACE_MS = 15_000;
+// How long a joined participant may be absent from the call room before the
+// reaper removes them as a ghost (their disconnect cleanup died with a
+// restarted instance, or never ran).
+const GHOST_PARTICIPANT_GRACE_MS = 30_000;
+// "Start call" against an existing call that nobody is actually in ends that
+// call and starts a fresh one — but never one this young, whose creator may
+// still be mid-join.
+const MIN_AGE_BEFORE_DEAD_CHECK_MS = 15_000;
+// A dead call older than this is ended SILENTLY (no call-log message): the
+// reaper's first run after deploy finds every call past restarts stranded,
+// and must not post "Voice call · 3 days" into those groups now.
+const SILENT_END_AFTER_MS = 6 * 60 * 60_000;
+const isLongDead = (call: Pick<IGroupCall, "startedAt">) =>
+  Date.now() - new Date(call.startedAt).getTime() > SILENT_END_AFTER_MS;
+const disconnectGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function absentKey(groupCallId: string, userId: string) {
+  return `groupcall:absent:${groupCallId}:${userId}`;
+}
 
 /**
  * Group DM voice/video calling. Unlike DMCall (a strict ring/accept/reject
@@ -186,7 +213,20 @@ export async function startOrJoinGroupCall(
 
     const existing = await GroupCall.findOne({ groupId, status: "active" });
     if (existing) {
-      return await joinExistingCall(io, socket, userId, existing);
+      // An "active" call with none of its participants actually in the room
+      // is a leftover (a restart dropped every disconnect timer that would
+      // have emptied it). Joining it used to be the outcome — silently, with
+      // NOBODY rung, because joining an existing call never rings — so the
+      // user sat alone in a dead call wondering why no one picked up. End it
+      // and start a real one instead.
+      const present = await userIdsInRoom(io, existing._id.toString());
+      const live = existing.joinedParticipants.some((p) => present.has(p.toString()));
+      const oldEnough = Date.now() - new Date(existing.startedAt).getTime() > MIN_AGE_BEFORE_DEAD_CHECK_MS;
+      if (live || !oldEnough) {
+        return await joinExistingCall(io, socket, userId, existing);
+      }
+      console.log(`[groupCall] ending dead call ${existing._id} (nobody in its room) before starting a new one`);
+      await endGroupCallNow(io, existing._id.toString(), { silent: isLongDead(existing) });
     }
 
     let call;
@@ -261,7 +301,12 @@ export async function startOrJoinGroupCall(
 // currently-active GroupCall — the same "no-op for anything that doesn't
 // match" contract server.ts's endVoiceSessionIfEmpty already relies on for
 // its own best-effort disconnect sweep.
-async function removeParticipant(io: Server, groupCallId: string, userId: string): Promise<void> {
+async function removeParticipant(
+  io: Server,
+  groupCallId: string,
+  userId: string,
+  { silent = false }: { silent?: boolean } = {},
+): Promise<void> {
   if (!mongoose.Types.ObjectId.isValid(groupCallId)) return;
   try {
     const call = await GroupCall.findOneAndUpdate(
@@ -272,48 +317,68 @@ async function removeParticipant(io: Server, groupCallId: string, userId: string
     if (!call) return;
 
     io.to(groupCallId).emit("webrtc:user-left", { userId });
+    await redis.del(absentKey(groupCallId, userId)).catch(() => {});
 
     if (call.joinedParticipants.length === 0) {
-      const endedAt = new Date();
-      call.status = "ended";
-      call.endedAt = endedAt;
-      await call.save();
-      io.socketsLeave(groupCallId);
-
-      const durationSeconds = Math.max(
-        0,
-        Math.round((endedAt.getTime() - call.startedAt.getTime()) / 1000),
+      // Filtered on "still active" so a concurrent removal of the other
+      // last participant can't write a second call-log entry.
+      const ended = await GroupCall.findOneAndUpdate(
+        { _id: groupCallId, status: "active", joinedParticipants: { $size: 0 } },
+        { status: "ended", endedAt: new Date() },
+        { new: true },
       );
-      // "completed" regardless of duration — a lone initiator who leaves
-      // immediately still gets a log entry rather than "missed" (nobody was
-      // ever formally rung-and-declined the way a DM call can be; per-person
-      // "you missed this" is already covered by the incoming push above).
-      await createGroupCallLogMessage(io, call, "completed", durationSeconds);
-
-      // Broadcast to BOTH the group room (updates anyone with that chat open
-      // — their "call in progress" banner) AND every participant's personal
-      // room (updates anyone still showing the ring UI who never opened this
-      // group's chat at all, since that's the only place a socket actually
-      // joins the group room — see GroupChatView.tsx's useSocket call. Ringing
-      // (group-call:incoming) already reaches personal rooms; "ended" not
-      // reaching that same audience left a rung-but-not-joined participant's
-      // incoming-call banner stuck forever, and worse, tapping "Join" on it
-      // afterward would start a brand-new call instead of recognizing the old
-      // one was already over.
-      const endedPayload = { groupCallId, groupId: call.groupId.toString() };
-      io.to(call.groupId.toString()).emit("group-call:ended", endedPayload);
-      const group = await Group.findById(call.groupId).select("participants").lean();
-      if (group) {
-        notifyGroupMembers(
-          io,
-          group.participants.map((p: any) => p.toString()),
-          "group-call:ended",
-          endedPayload,
-        );
-      }
+      if (ended) await finishEndedGroupCall(io, ended, { silent });
     }
   } catch (err) {
     console.error("removeParticipant (group call) error:", err);
+  }
+}
+
+// Force-ends a call regardless of who is still listed in it — used for a
+// call that is provably dead (nobody in its room). Idempotent.
+async function endGroupCallNow(io: Server, groupCallId: string, { silent = false } = {}): Promise<void> {
+  const ended = await GroupCall.findOneAndUpdate(
+    { _id: groupCallId, status: "active" },
+    { status: "ended", endedAt: new Date(), joinedParticipants: [] },
+    { new: true },
+  );
+  if (ended) await finishEndedGroupCall(io, ended, { silent });
+}
+
+async function finishEndedGroupCall(io: Server, call: IGroupCall, { silent = false } = {}): Promise<void> {
+  const groupCallId = call._id.toString();
+  io.in(groupCallId).socketsLeave(groupCallId);
+  const endedAt = call.endedAt ? new Date(call.endedAt) : new Date();
+  const durationSeconds = Math.max(
+    0,
+    Math.round((endedAt.getTime() - new Date(call.startedAt).getTime()) / 1000),
+  );
+  // "completed" regardless of duration — a lone initiator who leaves
+  // immediately still gets a log entry rather than "missed" (nobody was
+  // ever formally rung-and-declined the way a DM call can be; per-person
+  // "you missed this" is already covered by the incoming push above).
+  if (!silent) await createGroupCallLogMessage(io, call, "completed", durationSeconds);
+
+  // Broadcast to BOTH the group room (updates anyone with that chat open
+  // — their "call in progress" banner) AND every participant's personal
+  // room (updates anyone still showing the ring UI who never opened this
+  // group's chat at all, since that's the only place a socket actually
+  // joins the group room — see GroupChatView.tsx's useSocket call. Ringing
+  // (group-call:incoming) already reaches personal rooms; "ended" not
+  // reaching that same audience left a rung-but-not-joined participant's
+  // incoming-call banner stuck forever, and worse, tapping "Join" on it
+  // afterward would start a brand-new call instead of recognizing the old
+  // one was already over.
+  const endedPayload = { groupCallId, groupId: call.groupId.toString() };
+  io.to(call.groupId.toString()).emit("group-call:ended", endedPayload);
+  const group = await Group.findById(call.groupId).select("participants").lean();
+  if (group) {
+    notifyGroupMembers(
+      io,
+      group.participants.map((p: any) => p.toString()),
+      "group-call:ended",
+      endedPayload,
+    );
   }
 }
 
@@ -339,28 +404,162 @@ export function groupCallMediaReady(
   io.to(groupCallId).emit("webrtc:user-joined", { userId });
 }
 
+// Acked so clients can retry until it lands — a "leave" that showed
+// "Left {group}" locally but never reached the server left a ghost
+// participant that kept the call alive, and the NEXT group-call:start then
+// silently rejoined that stale call instead of ringing anyone.
 export async function leaveGroupCall(
   io: Server,
   socket: Socket,
   userId: string,
   data: { groupCallId?: string },
+  ack?: CallAck,
 ): Promise<void> {
   const groupCallId = data?.groupCallId;
-  if (!groupCallId) return;
+  if (!groupCallId) {
+    ack?.({ ok: false });
+    return;
+  }
   socket.leave(groupCallId);
+  cancelDisconnectGrace(groupCallId, userId);
   await removeParticipant(io, groupCallId, userId);
+  ack?.({ ok: true });
+}
+
+function cancelDisconnectGrace(groupCallId: string, userId: string): void {
+  const key = `${groupCallId}:${userId}`;
+  const timer = disconnectGraceTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    disconnectGraceTimers.delete(key);
+  }
 }
 
 // Called from server.ts's disconnect handler for every room the socket was
-// in — a no-op for any roomId that isn't a currently-active GroupCall's id
-// (see removeParticipant's guard), exactly like endVoiceSessionIfEmpty's own
-// contract for the equivalent voice-channel sweep.
+// in — a no-op for any roomId that isn't a currently-active GroupCall this
+// user is in, exactly like endVoiceSessionIfEmpty's own contract for the
+// equivalent voice-channel sweep. Removal waits out a grace window and only
+// happens if no socket of this user is back in the call room by then.
 export async function leaveGroupCallOnDisconnect(
   io: Server,
   userId: string,
   roomId: string,
 ): Promise<void> {
-  await removeParticipant(io, roomId, userId);
+  if (!mongoose.Types.ObjectId.isValid(roomId)) return;
+  try {
+    const inCall = await GroupCall.exists({ _id: roomId, status: "active", joinedParticipants: userId });
+    if (!inCall) return;
+    const key = `${roomId}:${userId}`;
+    if (disconnectGraceTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      disconnectGraceTimers.delete(key);
+      void (async () => {
+        if ((await userIdsInRoom(io, roomId)).has(userId)) return;
+        await removeParticipant(io, roomId, userId);
+      })().catch((err) => console.error("group-call disconnect teardown error:", err));
+    }, GROUP_CALL_DISCONNECT_GRACE_MS);
+    disconnectGraceTimers.set(key, timer);
+  } catch (err) {
+    console.error("leaveGroupCallOnDisconnect error:", err);
+  }
+}
+
+/**
+ * group-call:rejoin — sent by a client that is still in an active group call
+ * when its socket reconnects. The new socket is in none of the old one's
+ * rooms, so until this runs the relay drops all of its signaling and nobody
+ * can renegotiate with it. Puts the socket back in the call room, restores
+ * the participant if the grace window already removed them, and re-announces
+ * them: `resume: true` (they were never removed) lets every peer keep a
+ * connection that is still healthy; `resume: false` (they were, and every
+ * peer already closed its connection to them) makes every peer offer afresh.
+ * Returns the groupCallId on success so server.ts can track the room for the
+ * disconnect sweep.
+ */
+export async function rejoinGroupCall(
+  io: Server,
+  socket: Socket,
+  userId: string,
+  data: { groupCallId?: string },
+  ack?: CallAck,
+): Promise<string | null> {
+  const groupCallId = data?.groupCallId;
+  if (!groupCallId || !mongoose.Types.ObjectId.isValid(groupCallId)) {
+    ack?.({ ok: false, ended: true });
+    return null;
+  }
+  try {
+    const call = await GroupCall.findOne({ _id: groupCallId, status: "active" }).read("primary");
+    const group = call ? await Group.findById(call.groupId).select("participants isDisabled").lean() : null;
+    const isMember = !!group?.participants?.some((p: any) => p.toString() === userId);
+    if (!call || !group || group.isDisabled || !isMember) {
+      ack?.({ ok: false, ended: true });
+      return null;
+    }
+    const wasRemoved = !call.joinedParticipants.some((p) => p.toString() === userId);
+    if (wasRemoved) {
+      const res = await GroupCall.updateOne(
+        { _id: groupCallId, status: "active" },
+        { $addToSet: { joinedParticipants: new mongoose.Types.ObjectId(userId) } },
+      );
+      if (res.matchedCount === 0) {
+        ack?.({ ok: false, ended: true });
+        return null;
+      }
+    }
+    socket.join(groupCallId);
+    cancelDisconnectGrace(groupCallId, userId);
+    await redis.del(absentKey(groupCallId, userId)).catch(() => {});
+    io.to(groupCallId).emit("webrtc:user-joined", { userId, resume: !wasRemoved });
+    ack?.({ ok: true });
+    return groupCallId;
+  } catch (err) {
+    console.error("rejoinGroupCall error:", err);
+    ack?.({ ok: false });
+    return null;
+  }
+}
+
+// ── Ghost-participant reaper ───────────────────────────────────────────────
+// Disconnect grace timers live in one process's memory; a restart drops them
+// and leaves participants listed in a call they are no longer in. Those
+// ghosts keep the call "active" forever (it only ends once the list is
+// empty), so the group's call banner never clears and every later
+// group-call:start lands in a call nobody is in. Same contract as the DM
+// reaper: status-filtered and idempotent, safe on every instance at once.
+const GROUP_REAPER_INTERVAL_MS = 30_000;
+let groupReaperTimer: ReturnType<typeof setInterval> | null = null;
+
+export async function reapGhostGroupCallParticipants(io: Server): Promise<void> {
+  const calls = await GroupCall.find({ status: "active" })
+    .select("_id joinedParticipants startedAt")
+    .limit(500)
+    .lean();
+  for (const call of calls) {
+    const groupCallId = call._id.toString();
+    const silent = isLongDead(call);
+    if (call.joinedParticipants.length === 0) {
+      await endGroupCallNow(io, groupCallId, { silent });
+      continue;
+    }
+    const present = await userIdsInRoom(io, groupCallId);
+    for (const p of call.joinedParticipants) {
+      const participantId = p.toString();
+      const absent = !present.has(participantId);
+      if ((await emptySince(absentKey(groupCallId, participantId), absent, GHOST_PARTICIPANT_GRACE_MS)) !== null) {
+        console.log(`[groupCall] removing ghost participant ${participantId} from call ${groupCallId}`);
+        await removeParticipant(io, groupCallId, participantId, { silent });
+      }
+    }
+  }
+}
+
+export function startGroupCallReaper(io: Server): void {
+  if (groupReaperTimer) return;
+  groupReaperTimer = setInterval(() => {
+    reapGhostGroupCallParticipants(io).catch((err) => console.error("group call reaper error:", err));
+  }, GROUP_REAPER_INTERVAL_MS);
+  groupReaperTimer.unref?.();
 }
 
 export async function getActiveGroupCall(groupId: string): Promise<{
