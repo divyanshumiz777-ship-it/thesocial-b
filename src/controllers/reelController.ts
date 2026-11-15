@@ -11,11 +11,6 @@ import {
   publishReelEvent,
   computeCompletionRate,
 } from "../lib/reelEventStream.ts";
-import { getPersonalizedFeed } from "../lib/reelRecommendation.ts";
-import {
-  isRecommendationServiceEnabled,
-  fetchRecommendedFeed,
-} from "../lib/aiServiceClient.ts";
 import { canViewFullProfile } from "../lib/profilePrivacy.ts";
 import { canViewRelationships } from "./followController.ts";
 import { filterReelsVisibleTo } from "../lib/creatorVisibility.ts";
@@ -271,107 +266,6 @@ function interactionUpdateFor(
   }
   return { $set: base };
 }
-
-/**
- * Hydrate Recommendation Service reel IDs back into the exact response shape the
- * feed already returns (populated Reel docs), preserving recommendation order.
- * Reads only — no writes.
- */
-const hydratePersonalizedReels = async (
-  reelIds: string[],
-): Promise<any[]> => {
-  const objectIds = reelIds
-    .map((id) => {
-      try {
-        return Types.ObjectId.createFromHexString(id);
-      } catch {
-        return null;
-      }
-    })
-    .filter((id): id is Types.ObjectId => id !== null);
-
-  if (objectIds.length === 0) return [];
-
-  const reels = await Reel.find({
-    _id: { $in: objectIds },
-    isDeleted: false,
-  })
-    .select("-captionsVtt")
-    .populate("creator_id", "name profilePic");
-
-  // Preserve the order returned by the Recommendation Service.
-  const byId = new Map<string, any>(
-    reels.map((r: any) => [r._id.toString(), r]),
-  );
-  return reelIds.map((id) => byId.get(id)).filter((r) => r != null);
-};
-
-/**
- * Personalized feed source with gated Recommendation Service integration.
- *
- * REC_SERVICE_ENABLED=false (default): returns the existing heuristic feed
- * (reelRecommendation.getPersonalizedFeed) exactly as before.
- *
- * REC_SERVICE_ENABLED=true: calls the Recommendation Service (250ms timeout,
- * 1 retry, circuit breaker). On timeout / unavailable / empty / invalid /
- * breaker-open / any exception it immediately falls back to the heuristic.
- * The rec path never throws; the response shape is unchanged.
- */
-export const resolvePersonalizedFeed = async (
-  userId: string,
-  limit: number,
-): Promise<any[]> => {
-  // Both sources (recommendation service and heuristic fallback) rank by
-  // engagement/recency only, so blocks and profile privacy are enforced here,
-  // at the single exit, rather than trusted to either source.
-  return filterReelsVisibleTo(userId, await resolveUnfilteredFeed(userId, limit));
-};
-
-const resolveUnfilteredFeed = async (
-  userId: string,
-  limit: number,
-): Promise<any[]> => {
-  if (isRecommendationServiceEnabled()) {
-    try {
-      // retries: 0 — fetchRecommendedFeed's own retry loop doesn't forward
-      // its retries option down into callInternalService, so leaving this
-      // unset let a slow-but-not-yet-tripped-breaker service cost up to
-      // ~500ms (two back-to-back 250ms-timeout attempts) before falling
-      // back. Capping at a single attempt bounds worst-case added latency to
-      // ~250ms and lets the circuit breaker — not per-request retries —
-      // absorb sustained slowness.
-      const reelIds = await fetchRecommendedFeed(userId, { limit, retries: 0 });
-      if (reelIds && reelIds.length > 0) {
-        const hydrated = await hydratePersonalizedReels(reelIds);
-        if (hydrated.length > 0) {
-          logger.info(
-            { userId, reason: "rec-ok", count: hydrated.length },
-            "resolvePersonalizedFeed: served from recommendation service",
-          );
-          return hydrated;
-        }
-        logger.info(
-          { userId, reason: "empty-hydration" },
-          "resolvePersonalizedFeed: recommendation ids returned no hydratable reels — falling back",
-        );
-      } else {
-        logger.info(
-          { userId, reason: "empty-or-unavailable" },
-          "resolvePersonalizedFeed: recommendation service returned nothing — falling back",
-        );
-      }
-    } catch (error) {
-      logger.warn(
-        { userId, reason: "exception", error: error instanceof Error ? error.message : String(error) },
-        "resolvePersonalizedFeed: recommendation service call threw — falling back to heuristic",
-      );
-    }
-  } else {
-    logger.debug({ userId, reason: "disabled" }, "resolvePersonalizedFeed: recommendation service disabled");
-  }
-  // Default + fallback: existing heuristic — behavior identical to today.
-  return getPersonalizedFeed(userId, limit);
-};
 
 export const trackReelEvent = async (c: Context) => {
   try {

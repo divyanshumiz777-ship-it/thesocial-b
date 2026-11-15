@@ -10,12 +10,12 @@ import {
   deleteComment,
   toggleCommentLike,
   getUserInteractions,
-  resolvePersonalizedFeed,
   togglePinReel,
 } from "../controllers/reelController.ts";
 import { getColdStartFeed } from "../lib/reelRecommendation.ts";
 import { authMiddleware } from "../middleware/authMiddleware.ts";
 import { filterReelsVisibleTo } from "../lib/creatorVisibility.ts";
+import { resolvePersonalizedFeedPage } from "../lib/personalizedFeed.ts";
 
 /** Every list below ranks by engagement or recency only; blocks and profile
  * privacy are applied on the way out (lib/creatorVisibility.ts). */
@@ -65,12 +65,16 @@ reelRouter.get("/feed/personalized/:userId", async (c: Context) => {
     if (!isSelf(c, userId)) return c.json({ error: "Forbidden" }, 403);
     const limit = parseLimit(c);
 
-    const feed = await resolvePersonalizedFeed(userId, limit);
+    // `cursor` comes from the previous page's nextCursor. Without one this is
+    // the first page (same response as before, plus nextCursor/source).
+    const page = await resolvePersonalizedFeedPage(userId, limit, c.req.query("cursor"));
 
     return c.json(
       {
-        feed,
-        count: feed.length,
+        feed: page.reels,
+        count: page.reels.length,
+        nextCursor: page.nextCursor,
+        source: page.source,
         timestamp: new Date().toISOString(),
       },
       200,

@@ -17,7 +17,13 @@ import logger from "./logger.ts";
 const STREAM_ENABLED =
   (process.env.REC_EVENT_STREAM_ENABLED || "false").toLowerCase() === "true";
 const STREAM_KEY = process.env.REEL_EVENTS_STREAM_KEY || "reel:events";
-const STREAM_MAXLEN = Number(process.env.REEL_EVENTS_STREAM_MAXLEN || 1_000_000);
+// Nothing consumes this stream in production yet (the recommendation
+// service's consumer was never started), so it only ever grows to this cap —
+// and it lives in the same Redis as rate limits and the response cache. At
+// 1,000,000 entries (~150MB) a small Redis plan fills up; 50,000 (~7MB) keeps
+// a useful recent window for when a consumer does run. XADD's MAXLEN trims the
+// existing stream down on the next publish, so lowering this shrinks it too.
+const STREAM_MAXLEN = Number(process.env.REEL_EVENTS_STREAM_MAXLEN || 50_000);
 
 export interface ReelEventPayload {
   user_id: string;
