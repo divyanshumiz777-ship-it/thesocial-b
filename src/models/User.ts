@@ -45,8 +45,16 @@ interface IUser extends Document {
   mutedUsers?: Types.ObjectId[];
   provider: string;
   providerAccountId?: string;
+  // Account lifecycle — see lib/accountStatus.ts. Absent on documents
+  // created before this field existed, which reads as "active".
+  accountStatus?: "active" | "deactivated" | "deleted";
+  deactivatedAt?: Date | null;
+  deletedAt?: Date | null;
+  // When the user accepted the Terms of Service + Privacy Policy (sign-up).
+  termsAcceptedAt?: Date;
   resetPasswordToken?: string;
   resetPasswordExpires?: Date;
+  resetPasswordAttempts?: number;
   // TOTP-based 2FA. twoFactorSecret is written as soon as setup starts (see
   // twoFactorController.ts::setup) but twoFactorEnabled only flips to true
   // once the user proves they actually saved it (verifySetup) — an
@@ -154,10 +162,24 @@ const UserSchema = new Schema<IUser>({
   tipsEnabled: { type: Boolean, default: false },
   provider: { type: String, default: "credentials" },
   providerAccountId: { type: String },
+  accountStatus: {
+    type: String,
+    enum: ["active", "deactivated", "deleted"],
+    default: "active",
+    index: true,
+  },
+  deactivatedAt: { type: Date, default: null },
+  deletedAt: { type: Date, default: null },
+  termsAcceptedAt: { type: Date },
   servers: [{ type: Schema.Types.ObjectId, ref: "DiscordServer" }],
   roles: [{ type: Schema.Types.ObjectId, ref: "Role" }],
-  resetPasswordToken: { type: String },
-  resetPasswordExpires: { type: Date },
+  // Password reset (controllers/passwordResetController.ts): an argon2 hash
+  // of the emailed 6-digit code, its expiry, and wrong-guess count. Hidden
+  // from default reads like password — a stored code hash must never ride
+  // along on a profile response.
+  resetPasswordToken: { type: String, select: false },
+  resetPasswordExpires: { type: Date, select: false },
+  resetPasswordAttempts: { type: Number, select: false },
   customStatus: {
     text: { type: String, maxlength: 128 },
     emoji: { type: String, maxlength: 50 },

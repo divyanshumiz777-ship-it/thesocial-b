@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { isSessionAccountActive } from "./lib/accountStatus.ts";
 import mongoose from "mongoose";
 import { serve } from "@hono/node-server";
 import type { ServerType } from "@hono/node-server";
@@ -223,6 +224,12 @@ async function startServer() {
         return next(new Error("Unauthorized"));
       }
       verify(token, process.env.JWT_SECRET as string, (err: any, decoded: any) => {
+        // Single-purpose tokens (2FA challenge, native handoff) share the
+        // secret but are not sessions — see authMiddleware.ts.
+        if (!err && decoded && (decoded.purpose !== undefined || typeof decoded.id !== "string")) {
+          console.warn(`Socket ${socket.id} rejected: non-session token`);
+          return next(new Error("Unauthorized"));
+        }
         if (err || !decoded) {
           console.warn(
             `Socket ${socket.id} rejected: ${err?.name || "invalid token"}` +
@@ -230,9 +237,17 @@ async function startServer() {
           );
           return next(new Error("Unauthorized"));
         }
-        socket.data.userId = decoded.id;
-        socket.data.email = decoded.email;
-        next();
+        // Same account-status gate as authMiddleware: a deactivated or
+        // deleted account's leftover sessions must not open sockets.
+        isSessionAccountActive(decoded.id).then((active) => {
+          if (!active) {
+            console.warn(`Socket ${socket.id} rejected: account not active`);
+            return next(new Error("Unauthorized"));
+          }
+          socket.data.userId = decoded.id;
+          socket.data.email = decoded.email;
+          next();
+        });
       });
     });
 

@@ -52,7 +52,11 @@ async function resolveViewerId(c: Context): Promise<string> {
       authHeader.slice(7),
       process.env.JWT_SECRET as string,
       "HS256"
-    )) as { id?: string | number };
+    )) as { id?: string | number; purpose?: unknown };
+    // A single-purpose token (2FA challenge, native handoff) is not a session:
+    // keying on it would serve that user's cached responses to someone who
+    // has only passed the FIRST factor.
+    if (payload?.purpose !== undefined) return "anonymous";
     return payload?.id ? String(payload.id) : "anonymous";
   } catch {
     return "anonymous";

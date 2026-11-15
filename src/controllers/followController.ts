@@ -11,6 +11,7 @@ import {
 } from "./notificationController.ts";
 import { getIoInstance } from "../config/socket.ts";
 import { invalidateAfterFollowChange } from "../lib/cacheInvalidation.ts";
+import { ACTIVE_ACCOUNT_FILTER, isInactiveAccount, inactiveAccountResponse } from "../lib/accountStatus.ts";
 
 const PROFILE_CARD_FIELDS =
   "name username profilePic about verified settings.privacy.profileVisibility";
@@ -60,7 +61,7 @@ export const followUser = async (c: Context) => {
     const [follower, followee, blocked, existing] = await Promise.all([
       User.findById(followerId).select("name profilePic"),
       User.findById(followeeId).select(
-        "name username profilePic settings.privacy blockedUsers"
+        "name username profilePic settings.privacy blockedUsers accountStatus"
       ),
       areBlocked(followerId, followeeId),
       Follow.findOne({
@@ -70,6 +71,9 @@ export const followUser = async (c: Context) => {
     ]);
     if (!followee) {
       return c.json({ error: "User not found" }, 404);
+    }
+    if (isInactiveAccount(followee)) {
+      return inactiveAccountResponse(c, followee);
     }
 
     if (blocked) {
@@ -614,8 +618,11 @@ export const getSuggestedCreators = async (c: Context) => {
       .sort((a, b) => b.count - a.count)
       .slice(0, limit);
 
+    // Reels by deleted accounts stay up as "Deleted user" content; never
+    // suggest following one.
     const users = await User.find({
       _id: { $in: ranked.map((r) => r.id) },
+      ...ACTIVE_ACCOUNT_FILTER,
     }).select("name username profilePic about verified settings.privacy.profileVisibility");
     const userMap = new Map(users.map((u) => [u._id.toString(), u]));
 

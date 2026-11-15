@@ -5,6 +5,12 @@ export const registerSchema = z.object({
   email: z.string().email("Invalid email address"),
   password: z.string().min(6, "Password must be at least 6 characters"),
   profilePic: z.instanceof(File).optional(),
+  // Multipart form field: the sign-up form's "I agree to the Terms and
+  // Privacy Policy" checkbox. Required: Google Play's user-generated-content
+  // policy expects users to accept the terms before they can post anything.
+  acceptedTerms: z
+    .any()
+    .refine((v) => v === "true", "You must accept the Terms of Service and Privacy Policy"),
 });
 
 export const loginSchema = z.object({
@@ -34,24 +40,58 @@ export const changePasswordSchema = z.object({
   newPassword: z.string().min(6, "Password must be at least 6 characters"),
 });
 
+// Identity (email, account id) comes ONLY from the verified idToken — see
+// lib/googleIdToken.ts. name/profilePic are display hints for a brand-new
+// account and are ignored when the token carries its own.
 export const providerLoginSchema = z.object({
-  email: z.string().email(),
-  name: z.string(),
-  profilePic: z.string().url().optional().nullable(),
   provider: z.string(),
-  providerAccountId: z.string(),
+  idToken: z.string().min(1, "idToken is required"),
+  name: z.string().optional(),
+  profilePic: z.string().url().optional().nullable(),
+  // The sign-in screen shows "By continuing you agree to the Terms…" next
+  // to the Google button; clients send true once that was shown.
+  acceptedTerms: z.boolean().optional(),
 });
 
 export const linkProviderSchema = z.object({
   userId: z.string(),
   provider: z.string(),
-  providerAccountId: z.string(),
+  idToken: z.string().min(1, "idToken is required"),
+});
+
+export const forgotPasswordSchema = z.object({
+  email: z.string().email("Enter a valid email address"),
+});
+
+export const resetPasswordSchema = z.object({
+  email: z.string().email("Enter a valid email address"),
+  code: z.string().regex(/^\s*\d{6}\s*$/, "Enter the 6-digit code from the email"),
+  newPassword: z.string().min(6, "Password must be at least 6 characters"),
+});
+
+// Settings → Account: deactivate / delete. Password for password accounts,
+// the account's email typed out for Google accounts, plus a 2FA code when
+// enabled; delete additionally needs confirmText "DELETE".
+export const accountActionSchema = z.object({
+  password: z.string().optional(),
+  confirmEmail: z.string().optional(),
+  twoFactorCode: z.string().optional(),
+  confirmText: z.string().optional(),
+});
+
+export const twoFactorCompleteSchema = z.object({
+  challengeToken: z.string().min(1),
+  twoFactorCode: z.string().min(6, "Enter the 6-digit code from your authenticator app"),
 });
 
 export type RegisterSchema = z.infer<typeof registerSchema>;
 export type LoginSchema = z.infer<typeof loginSchema>;
 export type ProviderLoginSchema = z.infer<typeof providerLoginSchema>;
 export type LinkProviderSchema = z.infer<typeof linkProviderSchema>;
+export type TwoFactorCompleteSchema = z.infer<typeof twoFactorCompleteSchema>;
+export type AccountActionSchema = z.infer<typeof accountActionSchema>;
+export type ForgotPasswordSchema = z.infer<typeof forgotPasswordSchema>;
+export type ResetPasswordSchema = z.infer<typeof resetPasswordSchema>;
 export type TwoFactorVerifySchema = z.infer<typeof twoFactorVerifySchema>;
 export type TwoFactorDisableSchema = z.infer<typeof twoFactorDisableSchema>;
 export type TwoFactorRegenerateBackupCodesSchema = z.infer<

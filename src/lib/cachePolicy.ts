@@ -63,6 +63,14 @@ export const CACHE_SKIP_PATH_PREFIXES: readonly string[] = [
   // cache entry, so the optimistic client-side toggle got silently reverted the
   // moment SWR's own revalidation re-fetched the still-cached (pre-toggle) list;
   // per-user list, cheap to compute, no benefit to caching it anyway
+  "/api/v1/reels/", // every reel GET: counts, comments, feeds and creator
+  // grids are kept live over the reel/creator socket rooms, and clients
+  // re-read a reel/comment list precisely to catch up (a reel coming on
+  // screen, a reconnect, reopening comments). Nothing ever invalidated these
+  // entries, so those re-reads replayed up to 60s-old data — and
+  // /reels/user/:id matched the "/user/" TTL rule, so a creator's grid was
+  // frozen for 10 MINUTES: a just-uploaded reel missing, a deleted one still
+  // there and still playable, with a comment on it "succeeding".
   "/api/v1/message/pinned", // same bug class: togglePinMessage emits
   // "message:pinned" over the socket, but every listener (including the
   // pinning user's own client) reacts to it by re-fetching this exact

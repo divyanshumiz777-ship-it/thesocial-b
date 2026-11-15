@@ -18,14 +18,26 @@ import { authMiddleware } from "../middleware/authMiddleware.ts";
 
 export const reelRouter = new Hono();
 
+/** `limit` query param, clamped — an unbounded one (limit=100000) loaded the
+ * whole collection into memory. */
+const parseLimit = (c: Context, fallback = 20, max = 50) =>
+  Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? String(fallback), 10) || fallback, 1), max);
+const parsePage = (c: Context) => Math.max(1, Number.parseInt(c.req.query("page") ?? "1", 10) || 1);
+
+/** These per-user routes take the id in the path for historical reasons, but
+ * only ever answer for the caller: they used to serve anyone's personalized
+ * feed and viewing analytics to anyone who asked. */
+const isSelf = (c: Context, userId: string) => c.get("user")?.id === userId;
+
 reelRouter.use(authMiddleware);
 
 reelRouter.post("/track-event", trackReelEvent);
 
 reelRouter.post("/create", createReel);
 
-// Comment routes — registered before /:reelId to prevent wild-card capture
-reelRouter.get("/comments/:commentId/like", toggleCommentLike);
+// Comment routes — registered before /:reelId to prevent wild-card capture.
+// (There used to be a GET alias for the like toggle: a state-changing GET
+// that any prefetch or retry could fire. No client uses it.)
 reelRouter.post("/comments/:commentId/like", toggleCommentLike);
 reelRouter.delete("/comments/:commentId", deleteComment);
 
@@ -45,7 +57,8 @@ reelRouter.delete("/:reelId", deleteReel);
 reelRouter.get("/feed/personalized/:userId", async (c: Context) => {
   try {
     const { userId } = c.req.param();
-    const limit = Number.parseInt(c.req.query("limit") ?? "20", 10);
+    if (!isSelf(c, userId)) return c.json({ error: "Forbidden" }, 403);
+    const limit = parseLimit(c);
 
     const feed = await resolvePersonalizedFeed(userId, limit);
 
@@ -66,13 +79,14 @@ reelRouter.get("/feed/personalized/:userId", async (c: Context) => {
 reelRouter.post("/feed/cold-start/:userId", async (c: Context) => {
   try {
     const { userId } = c.req.param();
-    const { interests, language, limit } = await c.req.json();
+    if (!isSelf(c, userId)) return c.json({ error: "Forbidden" }, 403);
+    const { interests, language, limit } = (await c.req.json().catch(() => null)) ?? {};
 
     const feed = await getColdStartFeed(
       userId,
-      interests ?? [],
-      language ?? "en",
-      limit ?? 20,
+      Array.isArray(interests) ? interests.filter((t: unknown) => typeof t === "string") : [],
+      typeof language === "string" ? language : "en",
+      Math.min(Math.max(Number(limit) || 20, 1), 50),
     );
 
     return c.json(
@@ -91,25 +105,35 @@ reelRouter.post("/feed/cold-start/:userId", async (c: Context) => {
 
 reelRouter.get("/explore/trending", async (c: Context) => {
   try {
-    const limit = Number.parseInt(c.req.query("limit") ?? "20", 10);
+    const limit = parseLimit(c);
+    const page = parsePage(c);
 
     const now = new Date();
     const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
     const { Reel } = await import("../models/Reel.ts");
 
-    const trendingReels = await Reel.find({
+    // One extra row tells the client whether to offer more (the feed used
+    // to dead-end after one page). Trending order shifts as counts change,
+    // so a later page can repeat a reel — clients de-duplicate by id.
+    const rows = await Reel.find({
       isDeleted: false,
       created_at: { $gte: twentyFourHoursAgo },
     })
-      .sort({ viewCount: -1, shareCount: -1, likeCount: -1 })
-      .limit(limit)
+      .sort({ viewCount: -1, shareCount: -1, likeCount: -1, _id: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit + 1)
+      .select("-captionsVtt")
       .populate("creator_id", "name profilePic");
+    const hasMore = rows.length > limit;
+    const trendingReels = hasMore ? rows.slice(0, limit) : rows;
 
     return c.json(
       {
         reels: trendingReels,
         count: trendingReels.length,
+        page,
+        hasMore,
       },
       200,
     );
@@ -121,24 +145,33 @@ reelRouter.get("/explore/trending", async (c: Context) => {
 
 reelRouter.get("/explore/tag/:tag", async (c: Context) => {
   try {
-    const { tag } = c.req.param();
-    const limit = Number.parseInt(c.req.query("limit") ?? "20", 10);
+    // Same normalisation createReel stores tags with: "#Travel" used to
+    // find nothing because every stored tag is lower-case and '#'-less.
+    const tag = (c.req.param("tag") ?? "").trim().toLowerCase().replace(/^#+/, "");
+    const limit = parseLimit(c);
+    const page = parsePage(c);
 
     const { Reel } = await import("../models/Reel.ts");
 
-    const tagReels = await Reel.find({
+    const rows = await Reel.find({
       tags: tag,
       isDeleted: false,
     })
-      .sort({ created_at: -1 })
-      .limit(limit)
+      .sort({ created_at: -1, _id: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit + 1)
+      .select("-captionsVtt")
       .populate("creator_id", "name profilePic");
+    const hasMore = rows.length > limit;
+    const tagReels = hasMore ? rows.slice(0, limit) : rows;
 
     return c.json(
       {
         reels: tagReels,
         tag,
         count: tagReels.length,
+        page,
+        hasMore,
       },
       200,
     );
@@ -150,8 +183,8 @@ reelRouter.get("/explore/tag/:tag", async (c: Context) => {
 
 reelRouter.get("/explore/all", async (c: Context) => {
   try {
-    const page = Number.parseInt(c.req.query("page") ?? "1", 10);
-    const limit = Number.parseInt(c.req.query("limit") ?? "20", 10);
+    const page = parsePage(c);
+    const limit = parseLimit(c);
 
     const skip = (page - 1) * limit;
 
@@ -160,9 +193,10 @@ reelRouter.get("/explore/all", async (c: Context) => {
     // Independent reads — the count used to wait for the page + populate.
     const [allReels, total] = await Promise.all([
       Reel.find({ isDeleted: false })
-        .sort({ created_at: -1 })
+        .sort({ created_at: -1, _id: -1 })
         .skip(skip)
         .limit(limit)
+        .select("-captionsVtt")
         .populate("creator_id", "name profilePic"),
       Reel.countDocuments({ isDeleted: false }),
     ]);
@@ -188,7 +222,8 @@ reelRouter.get("/explore/all", async (c: Context) => {
 reelRouter.get("/analytics/:userId", async (c: Context) => {
   try {
     const { userId } = c.req.param();
-    const days = Number.parseInt(c.req.query("days") ?? "7", 10);
+    if (!isSelf(c, userId)) return c.json({ error: "Forbidden" }, 403);
+    const days = Math.min(Math.max(Number.parseInt(c.req.query("days") ?? "7", 10) || 7, 1), 90);
 
     const { getFeedAnalytics } = await import("../lib/reelAnalytics.ts");
     const analytics = await getFeedAnalytics(userId, days);
@@ -203,7 +238,8 @@ reelRouter.get("/analytics/:userId", async (c: Context) => {
 reelRouter.get("/tags/recommended/:userId", async (c: Context) => {
   try {
     const { userId } = c.req.param();
-    const limit = Number.parseInt(c.req.query("limit") ?? "10", 10);
+    if (!isSelf(c, userId)) return c.json({ error: "Forbidden" }, 403);
+    const limit = parseLimit(c, 10);
 
     const { getRecommendedTags } = await import("../lib/reelAnalytics.ts");
     const tags = await getRecommendedTags(userId, limit);
@@ -217,7 +253,7 @@ reelRouter.get("/tags/recommended/:userId", async (c: Context) => {
 
 reelRouter.get("/trending/24h", async (c: Context) => {
   try {
-    const limit = Number.parseInt(c.req.query("limit") ?? "10", 10);
+    const limit = parseLimit(c, 10);
 
     const { getTrendingReels24h } = await import("../lib/reelAnalytics.ts");
     const reels = await getTrendingReels24h(limit);
@@ -231,14 +267,14 @@ reelRouter.get("/trending/24h", async (c: Context) => {
 
 reelRouter.post("/search", async (c: Context) => {
   try {
-    const { query, filters, limit } = await c.req.json();
+    const { query, filters, limit } = (await c.req.json().catch(() => null)) ?? {};
 
-    if (!query) {
+    if (!query || typeof query !== "string") {
       return c.json({ error: "Search query is required" }, 400);
     }
 
     const { searchReels } = await import("../lib/reelAnalytics.ts");
-    const reels = await searchReels(query, filters, limit ?? 20);
+    const reels = await searchReels(query, filters, Math.min(Math.max(Number(limit) || 20, 1), 50));
 
     return c.json({ reels, count: reels.length }, 200);
   } catch (error) {

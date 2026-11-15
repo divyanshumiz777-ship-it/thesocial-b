@@ -4,12 +4,23 @@ import argon2 from "argon2";
 import { Buffer } from "node:buffer";
 import { uploadOnCloudinary } from "../lib/cloudinary.ts";
 import { verifyTotpCode, verifyAndConsumeBackupCode } from "../lib/twoFactor.ts";
-import { signAppJwt } from "../lib/appJwt.ts";
+import {
+  signAppJwt,
+  signTwoFactorChallenge,
+  verifyTwoFactorChallenge,
+} from "../lib/appJwt.ts";
+import {
+  verifyGoogleIdToken,
+  GoogleIdTokenError,
+  type VerifiedGoogleIdentity,
+} from "../lib/googleIdToken.ts";
+import { accountStatusBlock, reactivateIfDeactivated } from "../lib/accountStatus.ts";
 import {
   RegisterSchema,
   LoginSchema,
   ProviderLoginSchema,
   LinkProviderSchema,
+  TwoFactorCompleteSchema,
 } from "../lib/validators.ts";
 
 export const registerUser = async (
@@ -34,6 +45,7 @@ export const registerUser = async (
       email: body.email,
       password: hashedPassword,
       provider: "credentials",
+      termsAcceptedAt: new Date(),
     });
 
     const profilePicFile = body.profilePic;
@@ -63,6 +75,113 @@ export const registerUser = async (
   }
 };
 
+/**
+ * Strips every credential field before a user document leaves the server.
+ */
+function toPublicAuthUser(user: InstanceType<typeof User>) {
+  const userObject = user.toObject();
+  delete userObject.password;
+  delete userObject.twoFactorSecret;
+  delete userObject.twoFactorBackupCodes;
+  delete userObject.resetPasswordToken;
+  delete userObject.resetPasswordExpires;
+  return userObject;
+}
+
+// Per-account lockout for wrong second-factor codes. The IP rate limit alone
+// doesn't bound guesses against ONE account (an attacker can spread them over
+// many addresses), and a 6-digit code is only a million possibilities.
+const TWO_FACTOR_MAX_FAILURES = 5;
+const TWO_FACTOR_LOCK_MS = 15 * 60 * 1000;
+const twoFactorFailures = new Map<string, { count: number; firstAt: number }>();
+
+function twoFactorLocked(userId: string): boolean {
+  const entry = twoFactorFailures.get(userId);
+  if (!entry) return false;
+  if (Date.now() - entry.firstAt > TWO_FACTOR_LOCK_MS) {
+    twoFactorFailures.delete(userId);
+    return false;
+  }
+  return entry.count >= TWO_FACTOR_MAX_FAILURES;
+}
+
+function recordTwoFactorResult(userId: string, ok: boolean): void {
+  if (ok) {
+    twoFactorFailures.delete(userId);
+    return;
+  }
+  const entry = twoFactorFailures.get(userId);
+  if (!entry || Date.now() - entry.firstAt > TWO_FACTOR_LOCK_MS) {
+    twoFactorFailures.set(userId, { count: 1, firstAt: Date.now() });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function twoFactorLockedResponse(c: Context) {
+  return c.json(
+    { message: "Too many incorrect codes. Please wait 15 minutes and try again.", code: "TWO_FACTOR_LOCKED" },
+    429,
+  );
+}
+
+/**
+ * Checks a TOTP code, falling back to a single-use backup code (consumed on
+ * success). `user` must have been loaded with +twoFactorSecret
+ * +twoFactorBackupCodes. Shared by password login and /auth/2fa/complete so
+ * the two paths can't drift apart.
+ */
+async function checkSecondFactor(
+  user: InstanceType<typeof User>,
+  code: string,
+): Promise<boolean> {
+  const userId = String(user._id);
+  const totpOk = user.twoFactorSecret
+    ? await verifyTotpCode(user.twoFactorSecret, code)
+    : false;
+  if (totpOk) {
+    recordTwoFactorResult(userId, true);
+    return true;
+  }
+
+  const remainingBackupCodes = await verifyAndConsumeBackupCode(
+    user.twoFactorBackupCodes ?? [],
+    code,
+  );
+  if (remainingBackupCodes === null) {
+    recordTwoFactorResult(userId, false);
+    return false;
+  }
+  user.twoFactorBackupCodes = remainingBackupCodes;
+  await user.save();
+  recordTwoFactorResult(userId, true);
+  return true;
+}
+
+function googleErrorResponse(c: Context, err: unknown) {
+  if (err instanceof GoogleIdTokenError) {
+    if (err.kind === "config") {
+      console.error("Provider Login Error:", err.message);
+      return c.json({ message: err.message }, 503);
+    }
+    return c.json(
+      {
+        message: "Google sign-in could not be verified. Please try again.",
+        code: "INVALID_GOOGLE_TOKEN",
+      },
+      401,
+    );
+  }
+  throw err;
+}
+
+/**
+ * Google sign-in / sign-up. The ONLY identity input is a Google-signed ID
+ * token (see lib/googleIdToken.ts): email and account id are read from the
+ * verified token, never from the request body. The body used to be trusted
+ * as-is, which let anyone mint a session for any account or register any
+ * email address.
+ */
 export const providerLogin = async (
   c: Context<
     any,
@@ -70,21 +189,48 @@ export const providerLogin = async (
     { in: { json: ProviderLoginSchema }; out: { json: ProviderLoginSchema } }
   >,
 ) => {
-  try {
-    const body = c.req.valid("json");
+  const body = c.req.valid("json");
 
-    const existingUser = await User.findOne({ email: body.email });
+  if (body.provider !== "google") {
+    return c.json({ message: `Unsupported sign-in provider: ${body.provider}` }, 400);
+  }
+
+  let identity: VerifiedGoogleIdentity;
+  try {
+    identity = await verifyGoogleIdToken(body.idToken);
+  } catch (err) {
+    return googleErrorResponse(c, err);
+  }
+
+  try {
+    const existingUser = await User.findOne({ email: identity.email });
 
     if (existingUser) {
       if (
-        existingUser.provider === body.provider &&
-        existingUser.providerAccountId === body.providerAccountId
+        existingUser.provider === "google" &&
+        existingUser.providerAccountId === identity.sub
       ) {
+        const blocked = accountStatusBlock(c, existingUser);
+        if (blocked) return blocked;
+
+        if (existingUser.twoFactorEnabled) {
+          // First factor (Google) passed; a session is only issued once
+          // /auth/2fa/complete accepts a code for this challenge.
+          return c.json(
+            {
+              requiresTwoFactor: true,
+              challengeToken: signTwoFactorChallenge(String(existingUser._id)),
+            },
+            200,
+          );
+        }
+
+        await reactivateIfDeactivated(existingUser);
         const token = signAppJwt({
           id: String(existingUser._id),
           email: existingUser.email,
         });
-        return c.json({ user: existingUser.toObject(), token }, 200);
+        return c.json({ user: toPublicAuthUser(existingUser), token }, 200);
       } else if (existingUser.provider === "credentials") {
         return c.json(
           {
@@ -103,29 +249,78 @@ export const providerLogin = async (
         );
       }
     } else {
+      const name =
+        (identity.name ?? body.name ?? "").trim() || identity.email.split("@")[0];
       const newUser = new User({
-        name: body.name,
-        email: body.email,
-        profilePic: body.profilePic,
-        provider: body.provider,
-        providerAccountId: body.providerAccountId,
+        name,
+        email: identity.email,
+        profilePic: identity.picture ?? body.profilePic ?? undefined,
+        provider: "google",
+        providerAccountId: identity.sub,
         emailVerified: true,
+        termsAcceptedAt: body.acceptedTerms ? new Date() : undefined,
       });
       await newUser.save();
       const token = signAppJwt({
         id: String(newUser._id),
         email: newUser.email,
       });
-      return c.json({ user: newUser.toObject(), token }, 201);
+      return c.json({ user: toPublicAuthUser(newUser), token }, 201);
     }
   } catch (error) {
     console.error("Provider Login Error:", error);
-    const message = error instanceof Error ? error.message : "Unknown error";
-    console.error("Error details:", message);
     return c.json(
-      { message: `Internal server error during provider login: ${message}` },
+      { message: "Internal server error during provider login" },
       500,
     );
+  }
+};
+
+/**
+ * Finishes a sign-in that stopped at the second factor: trades a challenge
+ * token (issued by providerLogin) plus a TOTP or backup code for a session.
+ */
+export const completeTwoFactorLogin = async (
+  c: Context<
+    any,
+    any,
+    { in: { json: TwoFactorCompleteSchema }; out: { json: TwoFactorCompleteSchema } }
+  >,
+) => {
+  const body = c.req.valid("json");
+  const expired = () =>
+    c.json(
+      {
+        message: "This sign-in attempt has expired. Please sign in again.",
+        code: "CHALLENGE_EXPIRED",
+      },
+      401,
+    );
+
+  const userId = verifyTwoFactorChallenge(body.challengeToken);
+  if (!userId) return expired();
+
+  try {
+    // "+"-prefixed fields only: see loginUser's comment on select() mixing.
+    const user = await User.findById(userId).select(
+      "+twoFactorSecret +twoFactorBackupCodes",
+    );
+    if (!user || !user.twoFactorEnabled) return expired();
+
+    const blocked = accountStatusBlock(c, user);
+    if (blocked) return blocked;
+    if (twoFactorLocked(String(user._id))) return twoFactorLockedResponse(c);
+
+    if (!(await checkSecondFactor(user, body.twoFactorCode))) {
+      return c.json({ message: "Invalid two-factor code" }, 401);
+    }
+
+    await reactivateIfDeactivated(user);
+    const token = signAppJwt({ id: String(user._id), email: user.email });
+    return c.json({ user: toPublicAuthUser(user), token }, 200);
+  } catch (error) {
+    console.error("2FA Complete Error:", error);
+    return c.json({ message: "Internal server error during sign-in" }, 500);
   }
 };
 
@@ -146,22 +341,40 @@ export const linkProvider = async (
   if (loggedInUser.id !== body.userId) {
     return c.json({ message: "Forbidden" }, 403);
   }
+  if (body.provider !== "google") {
+    return c.json({ message: `Unsupported sign-in provider: ${body.provider}` }, 400);
+  }
+
+  let identity: VerifiedGoogleIdentity;
+  try {
+    identity = await verifyGoogleIdToken(body.idToken);
+  } catch (err) {
+    return googleErrorResponse(c, err);
+  }
 
   try {
     const userToUpdate = await User.findById(body.userId);
     if (!userToUpdate) {
       return c.json({ message: "User not found" }, 404);
     }
+    // Linking a Google account registered to a different email would let
+    // this account claim someone else's Google identity.
+    if (userToUpdate.email !== identity.email) {
+      return c.json(
+        { message: "That Google account uses a different email address than this account." },
+        409,
+      );
+    }
 
-    userToUpdate.provider = body.provider;
-    userToUpdate.providerAccountId = body.providerAccountId;
+    userToUpdate.provider = "google";
+    userToUpdate.providerAccountId = identity.sub;
     await userToUpdate.save();
 
     const token = signAppJwt({
       id: String(userToUpdate._id),
       email: userToUpdate.email,
     });
-    return c.json({ user: userToUpdate.toObject(), token }, 200);
+    return c.json({ user: toPublicAuthUser(userToUpdate), token }, 200);
   } catch (error) {
     console.error("Link Provider Error:", error);
     return c.json(
@@ -206,6 +419,9 @@ export const loginUser = async (
       return c.json({ message: "Invalid email or password" }, 401);
     }
 
+    const blocked = accountStatusBlock(c, user);
+    if (blocked) return blocked;
+
     if (user.twoFactorEnabled) {
       // Password alone is correct but not sufficient — tell the caller a
       // second factor is needed rather than logging in. A 200 here (not an
@@ -217,27 +433,14 @@ export const loginUser = async (
         return c.json({ requiresTwoFactor: true }, 200);
       }
 
-      const totpOk = user.twoFactorSecret
-        ? await verifyTotpCode(user.twoFactorSecret, body.twoFactorCode)
-        : false;
-
-      if (!totpOk) {
-        const remainingBackupCodes = await verifyAndConsumeBackupCode(
-          user.twoFactorBackupCodes ?? [],
-          body.twoFactorCode,
-        );
-        if (remainingBackupCodes === null) {
-          return c.json({ message: "Invalid two-factor code" }, 401);
-        }
-        user.twoFactorBackupCodes = remainingBackupCodes;
-        await user.save();
+      if (twoFactorLocked(String(user._id))) return twoFactorLockedResponse(c);
+      if (!(await checkSecondFactor(user, body.twoFactorCode))) {
+        return c.json({ message: "Invalid two-factor code" }, 401);
       }
     }
 
-    const userObject = user.toObject();
-    delete userObject.password;
-    delete userObject.twoFactorSecret;
-    delete userObject.twoFactorBackupCodes;
+    await reactivateIfDeactivated(user);
+    const userObject = toPublicAuthUser(user);
 
     const token = signAppJwt({
       id: String(user._id),

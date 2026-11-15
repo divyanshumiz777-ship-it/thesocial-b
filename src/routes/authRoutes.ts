@@ -6,7 +6,9 @@ import {
   providerLogin,
   loginUser,
   linkProvider,
+  completeTwoFactorLogin,
 } from "../controllers/authController.ts";
+import { requestPasswordReset, resetPassword } from "../controllers/passwordResetController.ts";
 import {
   getTwoFactorStatus,
   setupTwoFactor,
@@ -20,6 +22,9 @@ import {
   loginSchema,
   providerLoginSchema,
   linkProviderSchema,
+  twoFactorCompleteSchema,
+  forgotPasswordSchema,
+  resetPasswordSchema,
   twoFactorVerifySchema,
   twoFactorDisableSchema,
   twoFactorRegenerateBackupCodesSchema,
@@ -32,8 +37,11 @@ export const authRouter = new Hono();
 const handleValidationError = (result: any, c: any) => {
   if (!result.success) {
     console.error("Validation Error:", result.error);
+    // The first specific problem ("Password must be at least 6 characters")
+    // is what the app/web show, so lead with it instead of a generic line.
+    const first = result.error?.issues?.[0]?.message;
     return c.json(
-      { message: "Invalid request data", errors: result.error },
+      { message: first || "Invalid request data", errors: result.error },
       400,
     );
   }
@@ -55,6 +63,25 @@ authRouter.post(
   "/login",
   zValidator("json", loginSchema, handleValidationError),
   loginUser,
+);
+
+// Forgot password: email a 6-digit code, then trade it for a new password.
+authRouter.post(
+  "/forgot-password",
+  zValidator("json", forgotPasswordSchema, handleValidationError),
+  requestPasswordReset,
+);
+authRouter.post(
+  "/reset-password",
+  zValidator("json", resetPasswordSchema, handleValidationError),
+  resetPassword,
+);
+
+// Second half of a 2FA sign-in that started at /provider-login.
+authRouter.post(
+  "/2fa/complete",
+  zValidator("json", twoFactorCompleteSchema, handleValidationError),
+  completeTwoFactorLogin,
 );
 
 authRouter.post(

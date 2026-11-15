@@ -5,6 +5,7 @@ import {
   subscribePush,
   unsubscribePush,
   registerDeviceToken,
+  unregisterDeviceToken,
 } from "../controllers/pushController.ts";
 
 const pushRoutes = new Hono();
@@ -15,5 +16,6 @@ pushRoutes.get("/config", getPushConfig);
 pushRoutes.post("/subscribe", authMiddleware, subscribePush);
 pushRoutes.post("/unsubscribe", authMiddleware, unsubscribePush);
 pushRoutes.post("/register-device", authMiddleware, registerDeviceToken);
+pushRoutes.post("/unregister-device", authMiddleware, unregisterDeviceToken);
 
 export default pushRoutes;

@@ -46,6 +46,7 @@ describe("resolvePersonalizedFeed — gated recommendation integration", () => {
     (isRecommendationServiceEnabled as any).mockReturnValue(true);
     (fetchRecommendedFeed as any).mockResolvedValue([ID_A, ID_B]);
     (Reel.find as any).mockReturnValue({
+      select: vi.fn().mockReturnThis(),
       // returned out of order to prove ordering is restored from rec IDs
       populate: vi.fn().mockResolvedValue([
         { _id: ID_B, videoUrl: "vB" },
@@ -92,6 +93,7 @@ describe("resolvePersonalizedFeed — gated recommendation integration", () => {
     (isRecommendationServiceEnabled as any).mockReturnValue(true);
     (fetchRecommendedFeed as any).mockResolvedValue([ID_A]);
     (Reel.find as any).mockReturnValue({
+      select: vi.fn().mockReturnThis(),
       populate: vi.fn().mockResolvedValue([]),
     });
 

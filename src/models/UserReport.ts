@@ -15,13 +15,17 @@ export const REPORT_REASONS: ReportReason[] = [
   "other",
 ];
 
-export type ReportContentType = "profile" | "message" | "reel" | "comment" | "call";
+// "server": a whole community reported to the platform (filed against its
+// owner, with serverId set) — Google Play's user-generated-content policy
+// expects every kind of UGC surface to be reportable in-app.
+export type ReportContentType = "profile" | "message" | "reel" | "comment" | "call" | "server";
 export const REPORT_CONTENT_TYPES: ReportContentType[] = [
   "profile",
   "message",
   "reel",
   "comment",
   "call",
+  "server",
 ];
 
 export type ReportSeverity = "low" | "medium" | "high";

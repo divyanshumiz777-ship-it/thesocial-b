@@ -63,18 +63,39 @@ function getLimit(path: string): { window: number; max: number } {
     return { window: 60_000, max: 10 };
   if (
     path.startsWith("/api/v1/message/") ||
-    path.startsWith("/api/v1/dm/")
+    path.startsWith("/api/v1/dm/") ||
+    // Reels fire several requests per swipe on their own (view, watch_time,
+    // a live-count refresh, an interactions batch per page) and every reel
+    // call shares one bucket (keyed by the /api/v1/reels prefix) — at the
+    // default 60/min, ordinary fast swiping got likes and comments 429'd.
+    path.startsWith("/api/v1/reels/")
   )
     return { window: 60_000, max: 200 };
   return { window: 60_000, max: 60 };
 }
 
-function extractIp(c: Context): string {
+// Production runs on Render, whose edge is Cloudflare: Cloudflare sets
+// CF-Connecting-IP to the address that actually connected and OVERWRITES any
+// value a client sent, so it can't be forged through that path. The old code
+// read X-Real-IP (client-settable, or absent) unless TRUSTED_PROXY was set —
+// which it never was — so either every user shared one "unknown" bucket
+// (10 sign-ins per minute for the whole app) or a client could dodge limits
+// by sending a different X-Real-IP on each request.
+let warnedUnknownIp = false;
+export function extractIp(c: Context): string {
+  const cf = c.req.header("cf-connecting-ip") || c.req.header("true-client-ip");
+  if (cf) return cf.trim();
   const forwarded = c.req.header("x-forwarded-for");
   if (forwarded && process.env.TRUSTED_PROXY === "true") {
     return forwarded.split(",")[0].trim();
   }
-  return c.req.header("x-real-ip") || "unknown";
+  const realIp = c.req.header("x-real-ip");
+  if (realIp) return realIp.trim();
+  if (!warnedUnknownIp && process.env.NODE_ENV === "production") {
+    warnedUnknownIp = true;
+    console.warn("[rateLimit] no client-IP header on requests — all clients share one rate-limit bucket");
+  }
+  return "unknown";
 }
 
 export const rateLimit = async (c: Context, next: Next) => {

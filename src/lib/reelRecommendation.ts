@@ -37,13 +37,32 @@ export const calculateTrendingScore = (
   return watchTimeContribution + shareContribution;
 };
 
+/**
+ * Loads reels by id in the given order, dropping any deleted since.
+ *
+ * The feed cache used to hold the fully populated reel documents for 5
+ * minutes, so every reload inside that window showed counts as they were
+ * when the feed was built (a reel with 40 new likes still said 3), and a
+ * reel deleted in the meantime kept playing. Now only the ORDER is cached —
+ * the expensive part — and the documents are read fresh every time.
+ */
+const hydrateInOrder = async (ids: string[]): Promise<any[]> => {
+  if (ids.length === 0) return [];
+  const reels = await Reel.find({ _id: { $in: ids }, isDeleted: false })
+    .select("-captionsVtt")
+    .populate("creator_id", "name profilePic");
+  const byId = new Map(reels.map((r) => [r._id.toString(), r]));
+  return ids.map((id) => byId.get(id)).filter((r) => r != null);
+};
+
 export const getPersonalizedFeed = async (
   userId: string,
   limit: number = 20,
 ): Promise<any[]> => {
-  const cacheKey = `reel:feed:${userId}:${limit}`;
-  const cached = await cache.get<any[]>(cacheKey);
-  if (cached) return cached;
+  // New key name: the old one held whole documents, not an id list.
+  const cacheKey = `reel:feed-ids:${userId}:${limit}`;
+  const cachedIds = await cache.get<string[]>(cacheKey);
+  if (Array.isArray(cachedIds)) return hydrateInOrder(cachedIds);
 
   try {
     const userObjId = Types.ObjectId.createFromHexString(userId);
@@ -131,7 +150,8 @@ export const getPersonalizedFeed = async (
         _id: { $nin: interactedIds },
       })
         .sort({ created_at: -1 })
-        .limit(personalizedCount);
+        .limit(personalizedCount)
+        .select("-captionsVtt");
     const trendingQuery = (exclude: unknown[], overfetch: number) =>
       Reel.find({
         isDeleted: false,
@@ -139,14 +159,16 @@ export const getPersonalizedFeed = async (
         _id: { $nin: [...exclude, ...interactedIds] },
       })
         .sort({ viewCount: -1, shareCount: -1 })
-        .limit(trendingCount + overfetch);
+        .limit(trendingCount + overfetch)
+        .select("-captionsVtt");
     const randomQuery = (exclude: unknown[], overfetch: number) =>
       Reel.find({
         isDeleted: false,
         _id: { $nin: [...exclude, ...interactedIds] },
       })
         .sort({ created_at: -1 })
-        .limit(randomCount + overfetch);
+        .limit(randomCount + overfetch)
+        .select("-captionsVtt");
 
     let personalizedReels;
     let trendingReels;
@@ -195,7 +217,11 @@ export const getPersonalizedFeed = async (
 
     // Not awaited: filling the cache doesn't need to hold up the response.
     // (cache.set never rejects, and serializes the value synchronously.)
-    void cache.set(cacheKey, feedReels, 300); // 5-min TTL
+    void cache.set(
+      cacheKey,
+      feedReels.map((r) => r._id.toString()),
+      300,
+    ); // 5-min TTL
     return feedReels;
   } catch (error) {
     console.error("Error getting personalized feed:", error);

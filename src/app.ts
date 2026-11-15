@@ -32,6 +32,8 @@ import { adminRouter } from "./routes/adminRoutes.ts";
 import appealRoutes from "./routes/appealRoutes.ts";
 import savedItemRoutes from "./routes/savedItemRoutes.ts";
 import digestRoutes from "./routes/digestRoutes.ts";
+import { reportClientError } from "./controllers/clientErrorController.ts";
+import accountRoutes from "./routes/accountRoutes.ts";
 import pushRoutes from "./routes/pushRoutes.ts";
 import paymentRoutes from "./routes/paymentRoutes.ts";
 import { voiceSessionRouter } from "./routes/voiceSessionRoutes.ts";
@@ -164,6 +166,9 @@ app.route("/api/v1/appeals", appealRoutes);
 app.route("/api/v1/saved-items", savedItemRoutes);
 app.route("/api/v1/digest", digestRoutes);
 app.route("/api/v1/push", pushRoutes);
+app.route("/api/v1/account", accountRoutes);
+// Crash reports from the apps — see controllers/clientErrorController.ts.
+app.post("/api/v1/client-errors", reportClientError);
 app.route("/api/v1/payments", paymentRoutes);
 app.route("/api/v1/voice", voiceSessionRouter);
 

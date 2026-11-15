@@ -75,6 +75,12 @@ export const registerDeviceToken = async (c: Context) => {
       return c.json({ error: "fcmToken and a valid platform are required" }, 400);
     }
 
+    // An FCM token identifies a DEVICE, not a person. Rows were keyed by
+    // {user, fcmToken}, so when a second account signed in on the same phone
+    // the first account's row survived and its notifications (message
+    // previews included) kept arriving on the phone of whoever was signed in
+    // now. A token belongs to exactly one account: the latest to register it.
+    await PushSubscription.deleteMany({ fcmToken, user: { $ne: user.id } });
     await PushSubscription.findOneAndUpdate(
       { user: user.id, fcmToken },
       {
@@ -87,6 +93,23 @@ export const registerDeviceToken = async (c: Context) => {
     return c.json({ message: "Device registered" }, 200);
   } catch (error) {
     console.error("Error registering device token:", error);
+    return c.json({ error: "Internal server error" }, 500);
+  }
+};
+
+// Sign-out: stop delivering this account's notifications to this device.
+export const unregisterDeviceToken = async (c: Context) => {
+  try {
+    const user = c.get("user");
+    const body = await c.req.json().catch(() => ({}));
+    const { fcmToken } = body as { fcmToken?: string };
+    if (!fcmToken) {
+      return c.json({ error: "fcmToken is required" }, 400);
+    }
+    await PushSubscription.deleteMany({ user: user.id, fcmToken });
+    return c.json({ message: "Device unregistered" }, 200);
+  } catch (error) {
+    console.error("Error unregistering device token:", error);
     return c.json({ error: "Internal server error" }, 500);
   }
 };

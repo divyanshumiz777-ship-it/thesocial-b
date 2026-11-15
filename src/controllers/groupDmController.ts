@@ -115,6 +115,8 @@ async function verifyJWT(token: string): Promise<any> {
   try {
     const secret = process.env.JWT_SECRET as string;
     const decoded = await verify(token, secret, "HS256");
+    // Single-purpose tokens (2FA challenge, native handoff) are not sessions.
+    if ((decoded as { purpose?: unknown })?.purpose !== undefined) return null;
     return decoded;
   } catch (error) {
     console.error("JWT verification error:", error);

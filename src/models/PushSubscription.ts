@@ -42,6 +42,10 @@ const PushSubscriptionSchema = new Schema<IPushSubscription>({
 
 PushSubscriptionSchema.index({ user: 1, endpoint: 1 }, { unique: true, partialFilterExpression: { endpoint: { $exists: true } } });
 PushSubscriptionSchema.index({ user: 1, fcmToken: 1 }, { unique: true, partialFilterExpression: { fcmToken: { $exists: true } } });
+// registerDeviceToken first removes the token from every OTHER account
+// ({fcmToken, user: {$ne}}) — the compound index above is user-first and
+// can't serve that lookup.
+PushSubscriptionSchema.index({ fcmToken: 1 }, { partialFilterExpression: { fcmToken: { $exists: true } } });
 
 export const PushSubscription = mongoose.model<IPushSubscription>(
   "PushSubscription",

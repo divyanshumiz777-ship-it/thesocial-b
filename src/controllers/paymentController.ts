@@ -8,7 +8,6 @@ import { ServerTier } from "../models/ServerTier.ts";
 import { TierSubscription } from "../models/TierSubscription.ts";
 import { Reel } from "../models/Reel.ts";
 import {
-  paiseToFeePaise,
   getPlatformFeePercent,
   getRazorpayClient,
   getRazorpayKeyId,
@@ -23,12 +22,21 @@ import { invalidateAfterUserUpdate } from "../lib/cacheInvalidation.ts";
 
 const MIN_TIP_PAISE = 100; // ₹1.00 — Razorpay's practical minimum for a card/UPI payment
 
+// Tips carry NO platform fee: the creator is owed 100% of every tip, and a
+// tip unlocks nothing (no badge, role, emoji or content). Both conditions
+// are what keeps creator tips outside Google Play's billing requirement —
+// Play treats a 100%-to-creator, no-perk tip as a peer-to-peer payment
+// (Payments policy FAQ). Server-tier subscriptions (web only) still use
+// getPlatformFeePercent().
+const TIP_PLATFORM_FEE_PAISE = 0;
+
 // ── Feature status ──────────────────────────────────────────────────────────
 
 export const getPaymentsStatus = async (c: Context) => {
   return c.json({
     enabled: isRazorpayEnabled(),
     platformFeePercent: getPlatformFeePercent(),
+    tipFeePercent: 0,
     keyId: isRazorpayEnabled() ? getRazorpayKeyId() : "",
   });
 };
@@ -112,7 +120,7 @@ export const createTipOrder = async (c: Context) => {
     }
 
     const razorpay = getRazorpayClient();
-    const platformFeePaise = paiseToFeePaise(amountPaise);
+    const platformFeePaise = TIP_PLATFORM_FEE_PAISE;
 
     const order = await razorpay.orders.create({
       amount: amountPaise,

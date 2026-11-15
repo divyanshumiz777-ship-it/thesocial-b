@@ -16,6 +16,7 @@ import {
   notifyInBackground,
 } from "./notificationController.ts";
 import { isFriendRequestBlocked } from "../lib/serverPrivacy.ts";
+import { ACTIVE_ACCOUNT_FILTER, isInactiveAccount, inactiveAccountResponse } from "../lib/accountStatus.ts";
 
 export const sendFriendRequest = async (c: Context) => {
   try {
@@ -34,6 +35,9 @@ export const sendFriendRequest = async (c: Context) => {
     const receiver = await User.findById(receiverId);
     if (!receiver) {
       return c.json({ error: "User not found" }, 404);
+    }
+    if (isInactiveAccount(receiver)) {
+      return inactiveAccountResponse(c, receiver);
     }
 
     const isFriend = await User.findOne({
@@ -540,7 +544,7 @@ export const getUserProfile = async (c: Context) => {
     const [userProfile, currentUser, followEdge, pendingRequest] =
       await Promise.all([
         User.findById(userId).select(
-          "name email profilePic lastSeen about customStatus settings"
+          "name email profilePic lastSeen about customStatus settings accountStatus"
         ),
         // Only `friends` is read — not the viewer's whole document.
         User.findById(currentUserId).select("friends"),
@@ -560,6 +564,9 @@ export const getUserProfile = async (c: Context) => {
 
     if (!userProfile) {
       return c.json({ error: "User not found" }, 404);
+    }
+    if (isInactiveAccount(userProfile) && userId !== currentUserId) {
+      return inactiveAccountResponse(c, userProfile);
     }
 
     const isFriend = !!currentUser?.friends?.includes(
@@ -624,6 +631,7 @@ export const searchUsers = async (c: Context) => {
         $text: { $search: query },
         _id: { $ne: currentUserId, $nin: myBlocked },
         blockedUsers: { $ne: currentUserId },
+        ...ACTIVE_ACCOUNT_FILTER,
       },
       { score: { $meta: "textScore" } }
     )

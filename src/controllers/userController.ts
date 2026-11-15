@@ -1,3 +1,4 @@
+import { ACTIVE_ACCOUNT_FILTER, isInactiveAccount, inactiveAccountResponse } from "../lib/accountStatus.ts";
 // Lets the Settings UI decide whether to show the change-password form at
 // all — an OAuth-only account (provider !== "credentials") has no local
 // password to change, and submitting that form for one always 400s from
@@ -306,10 +307,15 @@ export const getAllUsers = async (c: Context) => {
       // Part 9: a blocked user (either direction) must not appear in
       // suggestions/listings — exclude self, users I blocked, and users who
       // blocked me.
+      // Capped: this returned EVERY account in the database to any signed-in
+      // caller — an enumeration/scraping vector and an unbounded query. No
+      // client calls it today; search (friendController.searchUsers) is the
+      // supported way to find people.
       const users = await User.find({
         _id: { $ne: authId, $nin: myBlocked },
         blockedUsers: { $ne: authId },
-      });
+        ...ACTIVE_ACCOUNT_FILTER,
+      }).limit(50);
 
       const myFollowingIds = new Set(
         (
@@ -342,11 +348,9 @@ export const getAllUsers = async (c: Context) => {
       return c.json({ users: enriched }, 200);
     }
 
-    const users = await User.find();
-    if (users.length === 0) {
-      return c.json({ message: "No users found" }, 404);
-    }
-    return c.json({ users }, 200);
+    // Unreachable behind authMiddleware, but never answer with raw user
+    // documents (emails, settings, provider ids) if that ever changes.
+    return c.json({ error: "Unauthorized" }, 401);
   } catch (error) {
     console.error("Error fetching users:", error);
     return c.json({ error: "Internal server error" }, 500);
@@ -372,8 +376,9 @@ export const getUser = async (c: Context) => {
           authHeader.slice(7),
           process.env.JWT_SECRET as string,
           "HS256"
-        )) as { id?: string };
-        viewerId = decoded?.id ?? null;
+        )) as { id?: string; purpose?: unknown };
+        // A single-purpose token (2FA challenge, native handoff) is not a session.
+        viewerId = decoded?.purpose === undefined ? decoded?.id ?? null : null;
       } catch {
         viewerId = null; // anonymous viewer
       }
@@ -394,6 +399,9 @@ export const getUser = async (c: Context) => {
     ]);
     if (!user) {
       return c.json({ message: "No user found" }, 404);
+    }
+    if (isInactiveAccount(user) && viewerId !== id) {
+      return inactiveAccountResponse(c, user);
     }
 
     const isFriend = !!viewer?.friends?.some((f) => f.toString() === id);
@@ -590,41 +598,17 @@ export const changePassword = async (
   return c.json({ success: true });
 };
 
+// Retired. This handler read route params (deleteId, userId) its route never
+// had, so it answered 400 to every call — and if those params were ever
+// "fixed", it would have let any server owner hard-delete ANY user's
+// account. Account deletion is self-service now: POST /api/v1/account/delete
+// (controllers/accountController.ts), which anonymizes instead of
+// hard-deleting so messages others received stay readable.
 export const deleteUser = async (c: Context) => {
-  const { id, deleteId, userId } = c.req.param();
-
-  if (
-    !mongoose.Types.ObjectId.isValid(id) ||
-    !mongoose.Types.ObjectId.isValid(userId) ||
-    !mongoose.Types.ObjectId.isValid(deleteId)
-  ) {
-    return c.json({ error: "Invalid ID format " }, 400);
-  }
-
-  try {
-    const canDelete = await DiscordServer.findOne({
-      _id: id,
-      members: {
-        $elemMatch: {
-          $or: [{ user: userId }, { user: deleteId, roles: "owner" }],
-        },
-      },
-    });
-    if (!canDelete) {
-      return c.json({ error: "Permission denied" }, 403);
-    }
-
-    const deletedUser = await User.findByIdAndDelete(id);
-
-    if (!deletedUser) {
-      return c.json({ error: "User not found" }, 404);
-    }
-
-    return c.json({ message: "User deleted successfully" }, 200);
-  } catch (error) {
-    console.error("Error deleting user:", error);
-    return c.json({ error: "Internal server error" }, 500);
-  }
+  return c.json(
+    { error: "Gone. Use POST /api/v1/account/delete to delete your own account." },
+    410,
+  );
 };
 
 export const updateLastSeen = async (c: Context) => {

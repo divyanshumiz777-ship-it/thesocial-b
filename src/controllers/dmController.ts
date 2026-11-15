@@ -1,6 +1,6 @@
 import { Context } from "hono";
 import mongoose from "mongoose";
-import Conversation from "../models/Conversation.ts";
+import Conversation, { pairKey } from "../models/Conversation.ts";
 import Message from "../models/Message.ts";
 import User from "../models/User.ts";
 import ConversationReadStatus from "../models/ConversationReadStatus.ts";
@@ -141,6 +141,9 @@ export const createDm = async (c: Context) => {
     if (!receiver) {
       return c.json({ error: "Receiver not found" }, 404);
     }
+    if (receiver.accountStatus === "deleted") {
+      return c.json({ error: "This account no longer exists.", code: "ACCOUNT_DELETED" }, 403);
+    }
 
     if (receiver.blockedUsers?.some((u) => u.toString() === senderId)) {
       return c.json({ error: "You cannot send messages to this user" }, 403);
@@ -178,7 +181,21 @@ export const createDm = async (c: Context) => {
     // write; every subsequent send reuses what the lookup above already found.
     let conversation = existingConversation;
     if (!conversation) {
-      conversation = await Conversation.create({ participants });
+      try {
+        conversation = await Conversation.create({
+          participants,
+          pairKey: pairKey(senderId, receiverId),
+        });
+      } catch (err) {
+        // A concurrent first message between these two users won the insert
+        // (see the pairKey index in models/Conversation.ts) — use its
+        // conversation instead of failing this send or making a second one.
+        if ((err as { code?: number })?.code !== 11000) throw err;
+        conversation = await Conversation.findOne({
+          participants: { $all: participants },
+        }).read("primary");
+        if (!conversation) throw err;
+      }
     }
 
     // A client retrying a send whose OWN response it never received (a

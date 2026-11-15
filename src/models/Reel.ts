@@ -20,6 +20,9 @@ export interface IReel extends Document {
   isPublic: boolean;
   isDeleted: boolean;
   isPinned: boolean;
+  // Set (together with isDeleted) while the creator's account is deactivated
+  // — see lib/accountStatus.ts. Reactivation restores exactly these reels.
+  hiddenByDeactivation?: boolean;
   pinnedAt?: Date;
   captionsVtt?: string;
   captionsStatus: "pending" | "ready" | "unavailable";
@@ -99,6 +102,10 @@ const ReelSchema = new Schema<IReel>({
     index: true,
   },
   isPinned: {
+    type: Boolean,
+    default: false,
+  },
+  hiddenByDeactivation: {
     type: Boolean,
     default: false,
   },

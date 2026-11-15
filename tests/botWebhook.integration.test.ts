@@ -15,6 +15,13 @@ vi.mock("mongoose", async () => {
   };
 });
 
+// The session's account-status gate reads the User collection; this suite
+// runs with no database and a synthetic user id, and is about bot logic.
+vi.mock("../src/lib/accountStatus.ts", async (importOriginal) => {
+  const actual: any = await importOriginal();
+  return { ...actual, isSessionAccountActive: vi.fn().mockResolvedValue(true) };
+});
+
 // vi.mock factories are hoisted above the rest of the file, so this can't
 // reference a later `const` — inline the literal and re-declare the const
 // below (outside the factories) for use in the actual test bodies.

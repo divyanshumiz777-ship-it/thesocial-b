@@ -340,6 +340,8 @@ describe("createTipOrder", () => {
         sender: ME,
         recipient: OTHER,
         amountPaise: 500,
+        // 100% to the creator — what keeps tips outside Google Play billing.
+        platformFeePaise: 0,
         razorpayOrderId: "order_abc123",
         status: "pending",
       }),

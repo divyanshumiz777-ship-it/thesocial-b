@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("../src/models/PushSubscription.ts", () => ({
-  PushSubscription: { findOneAndUpdate: vi.fn(), find: vi.fn() },
+  PushSubscription: { findOneAndUpdate: vi.fn(), find: vi.fn(), deleteMany: vi.fn() },
 }));
 
 import { PushSubscription } from "../src/models/PushSubscription.ts";
@@ -40,6 +40,12 @@ describe("registerDeviceToken", () => {
     await registerDeviceToken(c);
 
     expect(calls[0].status).toBe(200);
+    // A device token belongs to one account: registering it removes it from
+    // whichever account had it before (shared phone, account switch).
+    expect(PushSubscription.deleteMany).toHaveBeenCalledWith({
+      fcmToken: "abc-token",
+      user: { $ne: USER_ID },
+    });
     expect(PushSubscription.findOneAndUpdate).toHaveBeenCalledWith(
       { user: USER_ID, fcmToken: "abc-token" },
       expect.objectContaining({
