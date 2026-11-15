@@ -120,6 +120,7 @@ export const updateUserSettings = async (c: Context) => {
       return c.json({ error: "User not found" }, 404);
     }
     await invalidateAfterUserUpdate(id);
+    syncUserToAssistantIndex(id);
     return c.json({ settings: user.settings }, 200);
   } catch (error) {
     console.error("Error updating user settings:", error);
@@ -207,6 +208,7 @@ import { Reel } from "../models/Reel.ts";
 import { canViewRelationships } from "./followController.ts";
 import { redactParticipant } from "../lib/dmFormatting.ts";
 import { ChangePasswordSchema } from "../lib/validators.ts";
+import { syncUserToAssistantIndex } from "../lib/chatServiceClient.ts";
 
 function computeCreatorLevel(followerCount: number): string {
   if (followerCount >= 10000) return "Top Creator";
@@ -414,7 +416,11 @@ export const getUser = async (c: Context) => {
       // Curated view only — never return the raw Mongoose doc, which would
       // leak friends/blockedUsers/settings/providerAccountId/reset tokens.
       return c.json(
-        { user: { ...fullProfileView(user), stats }, restricted: false, visibility },
+        {
+          user: { ...fullProfileView(user, { includeEmail: viewerId === id }), stats },
+          restricted: false,
+          visibility,
+        },
         200
       );
     }
@@ -439,7 +445,7 @@ export const listFriends = async (c: Context) => {
     // Only the friends array is read — not the viewer's whole document.
     const me = await User.findById(id).select("friends").populate({
       path: "friends",
-      select: "name email profilePic lastSeen",
+      select: "name profilePic lastSeen",
     });
     const friends = Array.isArray(me?.friends) ? (me.friends as any) : [];
     return c.json({ friends }, 200);
@@ -556,6 +562,7 @@ export const editUser = async (c: Context) => {
     });
 
     await invalidateAfterUserUpdate(id);
+    syncUserToAssistantIndex(id);
     return c.json({ message: "User updated successfully", user }, 200);
   } catch (error) {
     console.error("Error updating user:", error);
@@ -788,10 +795,10 @@ export const userServers = async (c: Context) => {
     const [totalServers, servers] = await Promise.all([
       DiscordServer.countDocuments(query),
       DiscordServer.find(query)
-        .populate("owner", "name email profilePic")
+        .populate("owner", "name profilePic")
         .populate({
           path: "members.user",
-          select: "name email profilePic lastSeen",
+          select: "name profilePic lastSeen",
         })
         .sort({ updatedAt: -1 })
         .skip(skip)
@@ -942,7 +949,7 @@ export const getUserConversations = async (c: Context) => {
     const [participantDocs, lastMsgDocs, unreadRows] = await Promise.all([
       participantIds.length
         ? User.find({ _id: { $in: participantIds } }).select(
-            "name email profilePic lastSeen settings.privacy.profileVisibility"
+            "name profilePic lastSeen settings.privacy.profileVisibility"
           )
         : Promise.resolve([]),
       Promise.all(
@@ -1136,6 +1143,7 @@ export const updateProfile = async (c: Context) => {
     });
 
     await invalidateAfterUserUpdate(id);
+    syncUserToAssistantIndex(id);
     return c.json(
       {
         message: "Profile updated successfully",

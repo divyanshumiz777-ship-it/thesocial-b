@@ -174,7 +174,7 @@ export const forwardMessage = async (c: Context) => {
               attachmentsV2: source.attachmentsV2,
               forwardedFrom,
             });
-            const populated = await Message.findById(newMessage._id).populate("sender", "name profilePic email");
+            const populated = await Message.findById(newMessage._id).populate("sender", "name profilePic");
 
             if (io) {
               io.to(target.channelId).emit("messageCreated", populated);
@@ -186,7 +186,13 @@ export const forwardMessage = async (c: Context) => {
             }
             void fireWebhooksForEvent(target.serverId, "message_created", {
               channelId: target.channelId,
-              sender: { id: requester.id, name: requester.email },
+              // The forwarder's display name — never their email, which would
+              // otherwise go to whatever third-party URL the server's admins
+              // configured as a webhook.
+              sender: {
+                id: requester.id,
+                name: ((populated?.sender as any)?.name as string | undefined) || "Unknown",
+              },
               content: source.content,
               messageId: newMessage._id.toString(),
             }, io);
@@ -210,7 +216,7 @@ export const forwardMessage = async (c: Context) => {
               forwardedFrom,
             });
             await Conversation.findByIdAndUpdate(conv._id, { $push: { messages: newMessage._id } });
-            const populated = await Message.findById(newMessage._id).populate("sender", "name profilePic email about");
+            const populated = await Message.findById(newMessage._id).populate("sender", "name profilePic about");
 
             if (io) {
               io.to(conv._id.toString()).emit("dm:new-message", populated);
@@ -245,7 +251,7 @@ export const forwardMessage = async (c: Context) => {
             createdAt: new Date(),
           });
           await newMessage.save();
-          await newMessage.populate("sender", "name email profilePic");
+          await newMessage.populate("sender", "name profilePic");
 
           if (io) {
             io.to(group._id.toString()).emit("groupMessage", {

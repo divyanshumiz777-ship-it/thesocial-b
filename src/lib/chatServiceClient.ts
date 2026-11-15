@@ -145,7 +145,11 @@ export function isChatServiceEnabled(): boolean {
 
 export async function forwardChat(
   userId: string,
-  body: { message: string; conversation_id?: string }
+  body: {
+    message: string;
+    conversation_id?: string;
+    history?: Array<{ role: "user" | "assistant"; content: string }>;
+  }
 ): Promise<ChatResponse | null> {
   const result = await callInternalService<ChatResponse>(
     CHAT_URL,
@@ -198,7 +202,7 @@ export async function forwardGetConversation(
 ): Promise<ConversationResponse | null> {
   const result = await callInternalService<ConversationResponse>(
     CHAT_URL,
-    `/internal/v1/conversations/${conversationId}`,
+    `/internal/v1/conversations/${encodeURIComponent(conversationId)}`,
     { method: "GET", userId, timeoutMs: REQUEST_TIMEOUT_MS, retries: RETRIES, retryDelayMs: RETRY_DELAY_MS }
   );
   return result.ok && result.data ? result.data : null;
@@ -224,7 +228,9 @@ export async function forwardGetCapabilities(
 // the deleted content keeps surfacing through search/the assistant a while
 // longer; it never blocks or reverts the actual delete operation.
 export async function forwardDeleteContent(
-  scope: "server" | "channel" | "source" | "conversation" | "group",
+  // "user": the account's profile vectors + their notifications (account
+  // deactivate/delete — see accountController.ts).
+  scope: "server" | "channel" | "source" | "conversation" | "group" | "user",
   id: string,
   sourceType?: string,
 ): Promise<boolean> {
@@ -276,6 +282,17 @@ export async function forwardIngestDocument(
     }
   );
   return result.ok;
+}
+
+/**
+ * Re-index a user's profile after it changes (name, bio, custom status,
+ * privacy). The chat-service's single-document ingest first deletes the
+ * profile's existing vectors, so switching a profile to private — or an
+ * account becoming inactive — removes it from assistant search instead of
+ * leaving the old public copy behind. Fire-and-forget.
+ */
+export function syncUserToAssistantIndex(userId: string): void {
+  if (isChatServiceEnabled()) void forwardIngestDocument("user", userId);
 }
 
 // Live captions get a chunk roughly every few seconds for the length of a

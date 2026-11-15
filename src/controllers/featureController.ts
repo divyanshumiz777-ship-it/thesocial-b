@@ -21,6 +21,7 @@ import Conversation from "../models/Conversation.ts";
 import Group from "../models/Group.ts";
 import ServerMember from "../models/ServerMember.ts";
 import { Server } from "socket.io";
+import { syncUserToAssistantIndex } from "../lib/chatServiceClient.ts";
 
 // Shared by every generic, message-id-scoped endpoint in this file
 // (pin/unpin, list-pinned, mark-read, mark-read-bulk) — none of them checked
@@ -184,7 +185,7 @@ export const getPinnedMessages = async (c: Context) => {
     }
 
     const pinnedMessages = await Message.find(query)
-      .populate("sender", "name profilePic email")
+      .populate("sender", "name profilePic")
       .populate("pinnedBy", "name profilePic")
       .sort({ pinnedAt: -1 })
       .limit(50);
@@ -252,7 +253,7 @@ export const markMessageAsRead = async (c: Context) => {
           readBy: {
             user: {
               _id: userId,
-              name: prefetchedReader?.name ?? user.email,
+              name: prefetchedReader?.name ?? "Someone",
               profilePic: prefetchedReader?.profilePic,
             },
             readAt: new Date(),
@@ -352,7 +353,7 @@ export const markMessagesAsRead = async (c: Context) => {
           readBy: {
             user: {
               _id: userId,
-              name: readerDoc?.name ?? user.email,
+              name: readerDoc?.name ?? "Someone",
               profilePic: readerDoc?.profilePic,
             },
             readAt,
@@ -395,6 +396,7 @@ export const updateCustomStatus = async (c: Context) => {
       expiresAt,
     };
     await userDoc.save();
+    syncUserToAssistantIndex(String(userDoc._id));
 
     if (io) {
       io.emit("user:status-updated", {
@@ -424,6 +426,7 @@ export const clearCustomStatus = async (c: Context) => {
 
     userDoc.customStatus = undefined;
     await userDoc.save();
+    syncUserToAssistantIndex(String(userDoc._id));
 
     if (io) {
       io.emit("user:status-updated", {

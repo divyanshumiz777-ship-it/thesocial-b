@@ -13,6 +13,11 @@ vi.mock("../src/lib/chatServiceClient.ts", () => ({
   forwardGenerateReelCaptions: vi.fn(),
 }));
 vi.mock("../src/models/Reel.ts", () => ({ Reel: { find: vi.fn() } }));
+// Visibility filtering has its own suite (creatorVisibility.test.ts); here it is
+// an identity pass-through so these tests keep asserting source selection.
+vi.mock("../src/lib/creatorVisibility.ts", () => ({
+  filterReelsVisibleTo: vi.fn(async (_viewer: unknown, reels: unknown[]) => reels),
+}));
 
 import { resolvePersonalizedFeed } from "../src/controllers/reelController";
 import {

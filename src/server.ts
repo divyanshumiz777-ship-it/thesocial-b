@@ -15,6 +15,7 @@ import app from "./app.ts";
 import User from "./models/User.ts";
 import Message from "./models/Message.ts";
 import VoiceSession from "./models/VoiceSession.ts";
+import { canReadChannel, canJoinDmRoom } from "./lib/roomAccess.ts";
 import VoiceSessionTranscript from "./models/VoiceSessionTranscript.ts";
 import Channel from "./models/Channel.ts";
 import DiscordServer from "./models/DiscordServer.ts";
@@ -275,6 +276,13 @@ async function startServer() {
      * emit voice:caption regardless of what its own UI shows. */
     const voiceConsent = new Map<string, Set<string>>();
 
+    /** sessionId → the voice channel it belongs to, recorded when a
+     * participant consents (see voice:consent). Lets the caption handlers
+     * reject a session id paired with some other channel's room. */
+    const voiceSessionChannels = new Map<string, string>();
+    const MAX_AUDIO_CHUNK_BASE64 = 1_500_000; // ~1.1MB of audio, far above a 4s chunk
+    const MIN_AUDIO_CHUNK_INTERVAL_MS = 1_000;
+
     /** How long to wait after a user's last socket disconnects before
      * broadcasting them offline. Covers transient network drops, page
      * refreshes, and (now largely eliminated, but kept as defense in depth)
@@ -467,6 +475,7 @@ async function startServer() {
         );
         if (session) {
           voiceConsent.delete(session._id.toString());
+          voiceSessionChannels.delete(session._id.toString());
           io.to(channelId).emit("voice:session-ended", {
             channelId,
             sessionId: session._id.toString(),
@@ -740,6 +749,8 @@ async function startServer() {
       // needs the narrow set so that a second tab merely VIEWING the channel
       // can never evict a live participant from the call.
       const voiceRooms = new Set<string>();
+      /** voice:audio-chunk throttle (per socket). */
+      let lastAudioChunkAt = 0;
 
       console.log(
         `Socket ${socket.id} connected (user ${connectedUserId}, ` +
@@ -880,9 +891,18 @@ async function startServer() {
         }
       });
 
-      socket.on("join-channel", (channelId: string) => {
+      // Both joins used to accept any id from any signed-in socket, which
+      // delivered a private channel's messages and live voice captions — or
+      // someone else's DM edits and attachments — to whoever asked. See
+      // lib/roomAccess.ts for the rules.
+      socket.on("join-channel", async (channelId: string) => {
         try {
           if (!channelId) return;
+          // useProfileUpdates' shared broadcast room — not a channel.
+          if (channelId !== "global" && !(await canReadChannel(channelId, connectedUserId))) {
+            console.warn(`join-channel denied: user ${connectedUserId} channel ${channelId}`);
+            return;
+          }
           socket.join(channelId);
           joinedRooms.add(channelId);
           emitRoomCounts(channelId);
@@ -891,9 +911,13 @@ async function startServer() {
         }
       });
 
-      socket.on("join-dm", (conversationId: string) => {
+      socket.on("join-dm", async (conversationId: string) => {
         try {
           if (!conversationId) return;
+          if (!(await canJoinDmRoom(conversationId, connectedUserId))) {
+            console.warn(`join-dm denied: user ${connectedUserId} room ${conversationId}`);
+            return;
+          }
           socket.join(conversationId);
           joinedRooms.add(conversationId);
         } catch (err) {
@@ -969,9 +993,15 @@ async function startServer() {
 
       // ── Typing indicators ───────────────────────────────────────────────────
 
-      socket.on("typing", (channelId: string, userId: string) => {
+      // Typing relays: only into a room this socket actually joined (the
+      // joins enforce membership), and always as the verified user — the
+      // client-supplied userId used to let anyone show "X is typing" inside
+      // any channel or DM by id.
+      socket.on("typing", (channelId: string, _claimedUserId?: string) => {
         try {
           if (!checkRate("typing")) return;
+          if (!channelId || !socket.rooms.has(channelId)) return;
+          const userId = connectedUserId;
           const key = `${channelId}-${userId}`;
           clearTimeout(typingTimeouts.get(key));
           typingTimeouts.set(
@@ -992,8 +1022,9 @@ async function startServer() {
         (data: { roomId: string; userId: string; userName?: string }) => {
           try {
             if (!checkRate("typing:start")) return;
-            const { roomId, userId, userName } = data;
-            if (!roomId || !userId) return;
+            const { roomId, userName } = data ?? ({} as typeof data);
+            if (!roomId || !socket.rooms.has(roomId)) return;
+            const userId = connectedUserId;
             const key = `${roomId}-${userId}`;
             clearTimeout(typingTimeouts.get(key));
             typingTimeouts.set(
@@ -1006,7 +1037,7 @@ async function startServer() {
             // FIX: socket.to() excludes sender, preventing echo
             socket.to(roomId).emit("typing:start", {
               userId,
-              userName: userName || "User",
+              userName: typeof userName === "string" && userName ? userName.slice(0, 64) : "User",
               timestamp: Date.now(),
             });
           } catch {
@@ -1017,8 +1048,9 @@ async function startServer() {
 
       socket.on("typing:stop", (data: { roomId: string; userId: string }) => {
         try {
-          const { roomId, userId } = data;
-          if (!roomId || !userId) return;
+          const { roomId } = data ?? ({} as typeof data);
+          if (!roomId || !socket.rooms.has(roomId)) return;
+          const userId = connectedUserId;
           const key = `${roomId}-${userId}`;
           clearTimeout(typingTimeouts.get(key));
           typingTimeouts.delete(key);
@@ -1289,11 +1321,45 @@ async function startServer() {
       // voice:caption below refuses to relay or persist anything for a
       // speaker who hasn't sent this for the given session, so consent is
       // enforced here rather than trusted from client-side UI state alone.
-      socket.on("voice:consent", ({ sessionId }: { sessionId: string }) => {
-        if (!sessionId) return;
-        if (!voiceConsent.has(sessionId)) voiceConsent.set(sessionId, new Set());
-        voiceConsent.get(sessionId)!.add(connectedUserId);
+      //
+      // Consent is only recorded for a session this socket is actually IN:
+      // the session must be active and belong to a voice channel this socket
+      // joined through webrtc:join (which runs the membership check). Without
+      // that binding, any signed-in user could "consent" to an arbitrary
+      // session id and then push captions into any channel's room and append
+      // lines to someone else's meeting transcript (which the AI summarizes).
+      socket.on("voice:consent", async ({ sessionId }: { sessionId: string }) => {
+        try {
+          if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId)) return;
+          const session = await VoiceSession.findById(sessionId)
+            .select("channel status")
+            .lean();
+          if (!session || session.status !== "active") return;
+          const channelId = session.channel.toString();
+          if (!voiceRooms.has(channelId)) return;
+          voiceSessionChannels.set(sessionId, channelId);
+          if (!voiceConsent.has(sessionId)) voiceConsent.set(sessionId, new Set());
+          voiceConsent.get(sessionId)!.add(connectedUserId);
+        } catch (err) {
+          console.error("voice:consent error:", err);
+        }
       });
+
+      // Withdraw consent mid-call ("Stop captioning my voice"). Takes effect
+      // immediately: both caption paths below re-check consent per message.
+      socket.on("voice:consent-revoke", ({ sessionId }: { sessionId: string }) => {
+        if (!sessionId) return;
+        voiceConsent.get(sessionId)?.delete(connectedUserId);
+      });
+
+      /** True only when this user consented for this session, the session
+       * belongs to `channelId`, and THIS socket is in that voice channel. */
+      const mayCaption = (sessionId: string, channelId: string): boolean =>
+        !!sessionId &&
+        !!channelId &&
+        !!voiceConsent.get(sessionId)?.has(connectedUserId) &&
+        voiceSessionChannels.get(sessionId) === channelId &&
+        voiceRooms.has(channelId);
 
       socket.on(
         "voice:caption",
@@ -1304,13 +1370,15 @@ async function startServer() {
         // client-supplied.
         async (data: { channelId: string; sessionId: string; text: string; isFinal: boolean }) => {
           try {
-            const { channelId, sessionId, text, isFinal } = data;
-            if (!text?.trim()) return;
-            // No consent on file for this speaker/session → drop entirely,
-            // both the live relay and persistence. A non-consenting
-            // participant's own words never leave their device via this
-            // path, regardless of what a (possibly modified) client sends.
-            if (!voiceConsent.get(sessionId)?.has(connectedUserId)) return;
+            const { channelId, sessionId, isFinal } = data;
+            const text = typeof data.text === "string" ? data.text.slice(0, 1000) : "";
+            if (!text.trim()) return;
+            // No consent on file for this speaker/session (or the session
+            // isn't this socket's call) → drop entirely, both the live relay
+            // and persistence. A non-consenting participant's own words never
+            // leave their device via this path, regardless of what a
+            // (possibly modified) client sends.
+            if (!mayCaption(sessionId, channelId)) return;
 
             const payload = { channelId, sessionId, speakerId: connectedUserId, text, isFinal };
             socket.to(channelId).emit("voice:caption", payload);
@@ -1354,14 +1422,24 @@ async function startServer() {
           let ok = false;
           try {
             const { channelId, sessionId, audio, mimeType } = data;
-            if (!channelId || !sessionId || !audio) return;
+            if (!channelId || !sessionId || typeof audio !== "string" || !audio) return;
             // Same consent gate as voice:caption — a non-consenting
             // participant's audio never leaves the drop-here point below,
             // regardless of what a modified client might send.
-            if (!voiceConsent.get(sessionId)?.has(connectedUserId)) {
+            if (!mayCaption(sessionId, channelId)) {
               ok = true; // not an error condition, just not opted in
               return;
             }
+            // Clients send one ~4s chunk at a time. Anything far larger or far
+            // more frequent is a modified client running up the shared
+            // transcription quota for everyone — drop it.
+            if (audio.length > MAX_AUDIO_CHUNK_BASE64) return;
+            const now = Date.now();
+            if (now - lastAudioChunkAt < MIN_AUDIO_CHUNK_INTERVAL_MS) {
+              ok = true;
+              return;
+            }
+            lastAudioChunkAt = now;
             if (!isChatServiceEnabled()) return;
 
             const result = await forwardTranscribeAudio(connectedUserId, {

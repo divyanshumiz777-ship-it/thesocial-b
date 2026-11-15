@@ -26,6 +26,28 @@ function getUser(c: Context): JwtUser | null {
   return (c.get("user") as JwtUser) ?? null;
 }
 
+const MAX_MESSAGE_CHARS = 2000;
+const MAX_HISTORY_TURNS = 6;
+const MAX_HISTORY_CHARS = 1000;
+
+/** Prior turns the client shows on screen, so follow-ups ("and yesterday?")
+ * have context. Only the caller's own conversation with the assistant —
+ * bounded, typed, and never trusted for anything but prompt context. */
+function sanitizeHistory(raw: unknown): Array<{ role: "user" | "assistant"; content: string }> {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (t): t is { role: "user" | "assistant"; content: string } =>
+        !!t &&
+        typeof t === "object" &&
+        ((t as any).role === "user" || (t as any).role === "assistant") &&
+        typeof (t as any).content === "string" &&
+        (t as any).content.trim().length > 0,
+    )
+    .slice(-MAX_HISTORY_TURNS)
+    .map((t) => ({ role: t.role, content: t.content.slice(0, MAX_HISTORY_CHARS) }));
+}
+
 // ── POST /api/v1/assistant/chat ───────────────────────────────────────────────
 
 export async function handleChat(c: Context) {
@@ -47,6 +69,14 @@ export async function handleChat(c: Context) {
   if (!message) {
     return c.json({ error: "message is required" }, 400);
   }
+  // Every message is an LLM call against one shared Groq quota; an
+  // unbounded message let a single user burn it for everyone.
+  if (message.length > MAX_MESSAGE_CHARS) {
+    return c.json(
+      { error: `Messages to the assistant can be up to ${MAX_MESSAGE_CHARS} characters.` },
+      400,
+    );
+  }
 
   const conversationId =
     typeof body.conversationId === "string" ? body.conversationId : undefined;
@@ -54,6 +84,7 @@ export async function handleChat(c: Context) {
   const result = await forwardChat(user.id, {
     message,
     conversation_id: conversationId,
+    history: sanitizeHistory(body.history),
   });
 
   if (!result) {

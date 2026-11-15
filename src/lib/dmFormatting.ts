@@ -12,7 +12,7 @@ export function redactParticipant(p: any) {
   return {
     _id: p._id,
     name: p.name,
-    email: p.email,
+    // No email: the other participant's address is never exposed to peers.
     profilePic: visibility === "private" ? "" : (p.profilePic ?? ""),
     lastSeen: p.lastSeen,
   };

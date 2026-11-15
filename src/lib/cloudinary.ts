@@ -63,4 +63,36 @@ export function deriveVideoThumbnailUrl(videoUrl: string): string | undefined {
   return `${base}so_0/${versionSegment}${publicIdPath}.jpg`;
 }
 
+/**
+ * True only for an https delivery URL on res.cloudinary.com, inside THIS
+ * app's cloud and of one of the given resource types — i.e. something our
+ * own upload endpoint produced.
+ *
+ * createReel used to accept any string as videoUrl/thumbnailUrl: every
+ * viewer's device then fetched whatever server a creator pointed it at (an
+ * IP-logging tracker, say), and the chat-service downloaded it to generate
+ * captions. When CLOUDINARY_CLOUD_NAME is unset (local dev without uploads)
+ * the cloud segment can't be checked, so any res.cloudinary.com cloud passes.
+ */
+export function isOwnCloudinaryUrl(
+  value: unknown,
+  resourceTypes: Array<"image" | "video"> = ["video"],
+): boolean {
+  if (typeof value !== "string" || value.length > 2048) return false;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:" || url.hostname !== "res.cloudinary.com") return false;
+  if (url.username || url.password || url.port) return false;
+  const [, cloud, resourceType, deliveryType] = url.pathname.split("/");
+  const expectedCloud = process.env.CLOUDINARY_CLOUD_NAME?.trim();
+  if (!cloud || (expectedCloud && cloud !== expectedCloud)) return false;
+  return (
+    (resourceTypes as string[]).includes(resourceType ?? "") && deliveryType === "upload"
+  );
+}
+
 export { uploadOnCloudinary };

@@ -69,8 +69,8 @@ export const sendFriendRequest = async (c: Context) => {
     if (existingRequest) {
       if (existingRequest.status === "pending") {
         await existingRequest.populate([
-          { path: "sender", select: "name profilePic email" },
-          { path: "receiver", select: "name profilePic email" },
+          { path: "sender", select: "name username profilePic" },
+          { path: "receiver", select: "name username profilePic" },
         ]);
         return c.json(
           {
@@ -88,8 +88,8 @@ export const sendFriendRequest = async (c: Context) => {
       await existingRequest.save();
 
       await existingRequest.populate([
-        { path: "sender", select: "name profilePic email" },
-        { path: "receiver", select: "name profilePic email" },
+        { path: "sender", select: "name username profilePic" },
+        { path: "receiver", select: "name username profilePic" },
       ]);
 
       const io = getIoInstance();
@@ -133,8 +133,8 @@ export const sendFriendRequest = async (c: Context) => {
     await friendRequest.save();
 
     await friendRequest.populate([
-      { path: "sender", select: "name profilePic email" },
-      { path: "receiver", select: "name profilePic email" },
+      { path: "sender", select: "name username profilePic" },
+      { path: "receiver", select: "name username profilePic" },
     ]);
 
     const io = getIoInstance();
@@ -187,7 +187,7 @@ export const getPendingRequests = async (c: Context) => {
       receiver: userId,
       status: "pending",
     })
-      .populate("sender", "name profilePic email lastSeen")
+      .populate("sender", "name username profilePic lastSeen")
       .sort({ createdAt: -1 })
       .limit(50);
 
@@ -207,7 +207,7 @@ export const getSentRequests = async (c: Context) => {
       sender: userId,
       status: "pending",
     })
-      .populate("receiver", "name profilePic email lastSeen")
+      .populate("receiver", "name username profilePic lastSeen")
       .sort({ createdAt: -1 })
       .limit(50);
 
@@ -252,15 +252,15 @@ export const acceptFriendRequest = async (c: Context) => {
     });
 
     await friendRequest.populate([
-      { path: "sender", select: "name profilePic email" },
-      { path: "receiver", select: "name profilePic email" },
+      { path: "sender", select: "name username profilePic" },
+      { path: "receiver", select: "name username profilePic" },
     ]);
 
     const sender = await User.findById(friendRequest.sender).select(
-      "name profilePic email lastSeen"
+      "name username profilePic lastSeen"
     );
     const receiver = await User.findById(friendRequest.receiver).select(
-      "name profilePic email lastSeen"
+      "name username profilePic lastSeen"
     );
 
     const io = getIoInstance();
@@ -329,8 +329,8 @@ export const rejectFriendRequest = async (c: Context) => {
     await friendRequest.save();
 
     await friendRequest.populate([
-      { path: "sender", select: "name profilePic email" },
-      { path: "receiver", select: "name profilePic email" },
+      { path: "sender", select: "name username profilePic" },
+      { path: "receiver", select: "name username profilePic" },
     ]);
 
     const io = getIoInstance();
@@ -403,7 +403,7 @@ export const getFriendsList = async (c: Context) => {
 
     const userDoc = await User.findById(userId).populate(
       "friends",
-      "name profilePic email lastSeen"
+      "name username profilePic lastSeen"
     );
 
     if (!userDoc) {
@@ -429,7 +429,7 @@ export const getOnlineFriends = async (c: Context) => {
 
     const userDoc = await User.findById(userId).populate(
       "friends",
-      "name profilePic email lastSeen"
+      "name username profilePic lastSeen"
     );
 
     if (!userDoc) {
@@ -544,7 +544,7 @@ export const getUserProfile = async (c: Context) => {
     const [userProfile, currentUser, followEdge, pendingRequest] =
       await Promise.all([
         User.findById(userId).select(
-          "name email profilePic lastSeen about customStatus settings accountStatus"
+          "name profilePic lastSeen about customStatus settings accountStatus"
         ),
         // Only `friends` is read — not the viewer's whole document.
         User.findById(currentUserId).select("friends"),
@@ -636,7 +636,7 @@ export const searchUsers = async (c: Context) => {
       { score: { $meta: "textScore" } }
     )
       .sort({ score: { $meta: "textScore" } })
-      .select("name username email profilePic lastSeen about verified customStatus settings")
+      .select("name username profilePic lastSeen about verified customStatus settings")
       .limit(onlyCreators ? 60 : 20);
 
     // The three enrichment reads only depend on the result set, so they run

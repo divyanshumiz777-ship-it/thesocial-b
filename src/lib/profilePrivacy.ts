@@ -49,13 +49,20 @@ export function redactedProfileView(user: any) {
   };
 }
 
-/** Curated full view — avoids leaking settings/friends/blockedUsers/password. */
-export function fullProfileView(user: any) {
+/**
+ * Curated full view — avoids leaking settings/friends/blockedUsers/password.
+ *
+ * The email address is included ONLY for the account owner reading their own
+ * profile (`includeEmail`). A public profile is public about who someone is,
+ * not how to contact them off-platform — returning it to every viewer let any
+ * signed-in user collect anyone's address.
+ */
+export function fullProfileView(user: any, opts: { includeEmail?: boolean } = {}) {
   return {
     _id: user._id,
     name: user.name,
     username: user.username ?? "",
-    email: user.email,
+    ...(opts.includeEmail ? { email: user.email } : {}),
     profilePic: user.profilePic ?? "",
     bannerUrl: user.bannerUrl ?? "",
     about: user.about ?? "",
@@ -75,7 +82,9 @@ export function buildProfileView(
   user: any,
   opts: { viewerId?: string | null; isFriend?: boolean; isFollower?: boolean }
 ) {
+  const targetId = user?._id?.toString?.() ?? String(user?._id ?? "");
+  const isSelf = !!opts.viewerId && !!targetId && opts.viewerId === targetId;
   return canViewFullProfile(user, opts)
-    ? fullProfileView(user)
+    ? fullProfileView(user, { includeEmail: isSelf })
     : redactedProfileView(user);
 }

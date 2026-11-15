@@ -569,6 +569,20 @@ export const editServer = async (
     }
 
     await invalidateAfterServerUpdate(serverId);
+
+    // Keep the assistant's index in step with the edit. A visibility switch
+    // matters most: the server and its channels are re-filed under the new
+    // visibility (single-document ingest drops the old vectors first). The
+    // assistant also re-checks visibility/membership at query time, so this
+    // is freshness, not the security boundary.
+    if (updatedServer && isChatServiceEnabled()) {
+      void forwardIngestDocument("server", updatedServer._id.toString());
+      if (updates.visibility !== undefined) {
+        for (const ch of updatedServer.channels ?? []) {
+          void forwardIngestDocument("channel", ch.toString());
+        }
+      }
+    }
     return c.json(
       { message: "Server updated successfully", server: updatedServer },
       200
@@ -1587,10 +1601,19 @@ export const joinPublicServer = async (
 
     const io = c.get("io" as any) as Server | undefined;
     if (io) {
-      void fireWebhooksForEvent(serverId.toString(), "member_joined", {
-        userId: user.id,
-        name: user.email,
-      }, io);
+      // Display name, like the approve-join path below — this used to send
+      // the joiner's EMAIL to whatever third-party URL the server's admins
+      // registered as a webhook.
+      void User.findById(user.id)
+        .select("name")
+        .lean()
+        .then((joiner) =>
+          fireWebhooksForEvent(serverId.toString(), "member_joined", {
+            userId: user.id,
+            name: joiner?.name ?? "New member",
+          }, io),
+        )
+        .catch(() => {});
       io.to(serverId.toString()).emit("serverUpdated", {
         serverId,
         updateType: "newMember",
@@ -1736,7 +1759,7 @@ export const getJoinRequests = async (
     const server = await DiscordServer.findById(serverId)
       .populate({
         path: "joinRequests.user",
-        select: "name email profilePic",
+        select: "name username profilePic",
       })
       .lean();
 
@@ -1799,7 +1822,7 @@ export const approveJoinRequest = async (
           roles: { $in: ["admin", "owner"] },
         })
       ),
-      deferFailure(User.findById(requestUserId).select("name email profilePic")),
+      deferFailure(User.findById(requestUserId).select("name profilePic")),
     ]);
     if (!server) {
       return c.json({ error: "Server not found" }, 404);

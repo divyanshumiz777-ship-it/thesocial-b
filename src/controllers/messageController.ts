@@ -5,6 +5,7 @@ import mongoose from "mongoose";
 import Channel from "../models/Channel.ts";
 import ChannelReadStatus from "../models/ChannelReadStatus.ts";
 import ServerMember from "../models/ServerMember.ts";
+import { canReadChannel } from "../lib/roomAccess.ts";
 import { uploadOnCloudinary } from "../lib/cloudinary.ts";
 import { Buffer } from "node:buffer";
 import User from "../models/User.ts";
@@ -42,20 +43,25 @@ async function findByClientMessageId(
   clientMessageId: string
 ) {
   return Message.findOne({ channel: channelId, sender: senderId, clientMessageId })
-    .populate("sender", "name profilePic email")
+    .populate("sender", "name profilePic")
     .populate({
       path: "replyTo",
-      populate: { path: "sender", select: "name profilePic email" },
+      populate: { path: "sender", select: "name profilePic" },
     });
 }
 
 export const searchMessages = async (c: Context) => {
   const { channelId } = c.req.param();
-  const query = c.req.query("q") || "";
-  const limit = Number.parseInt(c.req.query("limit") || "20", 10);
-  const skip = Number.parseInt(c.req.query("skip") || "0", 10);
+  const query = (c.req.query("q") || "").slice(0, 200);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(c.req.query("limit") || "20", 10) || 20));
+  const skip = Math.max(0, Number.parseInt(c.req.query("skip") || "0", 10) || 0);
   if (!channelId || !query) {
     return c.json({ error: "Channel ID and query required" }, 400);
+  }
+  // Same read rule as the channel's history and its socket room — searching
+  // used to work on any channel id, including private servers'.
+  if (!(await canReadChannel(channelId, c.get("user")?.id))) {
+    return c.json({ error: "Channel not found" }, 404);
   }
   try {
     const filter = { channel: channelId, $text: { $search: query } };
@@ -182,7 +188,7 @@ export const createMessage = async (c: Context) => {
         { server: serverId, user: senderId },
         "banned muted"
       ).lean(),
-      deferFailure(User.findById(senderId).select("name profilePic email")),
+      deferFailure(User.findById(senderId).select("name profilePic")),
     ]);
 
     if (!channelForAuth || channelForAuth.server?.toString() !== serverId) {
@@ -303,7 +309,7 @@ export const createMessage = async (c: Context) => {
         deferFailure(
           replyToRef
             ? Message.findById(replyToRef)
-                .populate("sender", "name profilePic email")
+                .populate("sender", "name profilePic")
                 
             : Promise.resolve(undefined)
         ),
@@ -451,14 +457,19 @@ export const getMessagesByChannelId = async (c: Context) => {
   const { channelId } = c.req.param();
   const viewer = c.get("user");
 
-  const page = parseInt(c.req.query("page") || "1");
-  const limit = parseInt(c.req.query("limit") || "50");
+  const page = Math.max(1, parseInt(c.req.query("page") || "1") || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(c.req.query("limit") || "50") || 50));
   const skip = (page - 1) * limit;
   if (!channelId) {
     return c.json({ error: "Channel ID is required" }, 400);
   }
   if (!mongoose.Types.ObjectId.isValid(channelId)) {
     return c.json({ error: "Invalid channel ID format" }, 400);
+  }
+  // Channel history had no access check at all: any signed-in user could
+  // read any channel — private servers included — given its id.
+  if (!(await canReadChannel(channelId, viewer?.id))) {
+    return c.json({ error: "Channel not found" }, 404);
   }
   try {
     // Block enforcement was inconsistent: enforced in shared member lists
@@ -476,10 +487,10 @@ export const getMessagesByChannelId = async (c: Context) => {
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
-        .populate("sender", "name profilePic email")
+        .populate("sender", "name profilePic")
         .populate({
           path: "replyTo",
-          populate: { path: "sender", select: "name profilePic email" },
+          populate: { path: "sender", select: "name profilePic" },
         }),
     ]);
     const hiddenUserIds = new Set<string>([
@@ -684,10 +695,10 @@ export const updateMessage = async (c: Context) => {
       updateOperation,
       { new: true }
     )
-      .populate("sender", "name profilePic email")
+      .populate("sender", "name profilePic")
       .populate({
         path: "replyTo",
-        populate: { path: "sender", select: "name profilePic email" },
+        populate: { path: "sender", select: "name profilePic" },
       });
 
     if (!updatedMessage) {

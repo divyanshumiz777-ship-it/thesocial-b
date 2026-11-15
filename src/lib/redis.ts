@@ -1,8 +1,13 @@
 import Redis from "ioredis";
 
-const redisUrl =
-  process.env.REDIS_URL ||
-  "rediss://red-d7v2vglb910c73akocvg:0HKozmXikWcWRq3sugX4ovcVAVp05qXr@oregon-keyvalue.render.com:6379";
+// REDIS_URL must be set in every deployed environment. There used to be a
+// hardcoded fallback here pointing at the PRODUCTION Redis, password included
+// — which both published that password with the source and silently pointed
+// any local run without REDIS_URL at production data.
+if (!process.env.REDIS_URL && process.env.NODE_ENV === "production") {
+  console.error("❌ REDIS_URL is not set — Redis features will not work in production");
+}
+const redisUrl = process.env.REDIS_URL || "redis://127.0.0.1:6379";
 
 const redis = new Redis(redisUrl, {
   maxRetriesPerRequest: 3,

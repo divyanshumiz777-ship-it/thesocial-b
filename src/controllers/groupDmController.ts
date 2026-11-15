@@ -90,7 +90,7 @@ async function createGroupSystemMessage(
     },
   });
   await message.save();
-  await message.populate("sender", "name email profilePic");
+  await message.populate("sender", "name profilePic");
 
   getIoInstance()
     .to(groupId)
@@ -140,10 +140,10 @@ async function findByClientMessageId(
   clientMessageId: string
 ) {
   return Message.findOne({ groupId, sender: senderId, clientMessageId })
-    .populate("sender", "name email profilePic")
+    .populate("sender", "name profilePic")
     .populate({
       path: "replyTo",
-      populate: { path: "sender", select: "name profilePic email" },
+      populate: { path: "sender", select: "name profilePic" },
     });
 }
 
@@ -220,7 +220,7 @@ export const createGroup = async (c: Context) => {
     });
 
     await group.save();
-    await group.populate("participants", "name email profilePic status");
+    await group.populate("participants", "name profilePic status");
 
     const io = getIoInstance();
     for (const memberId of allMembers) {
@@ -302,7 +302,7 @@ export const addMembers = async (c: Context) => {
     );
     await group.save();
 
-    await group.populate("participants", "name email profilePic");
+    await group.populate("participants", "name profilePic");
 
     // Notify every current participant (existing members' lists update; the
     // newly-added members — who were NOT in the group room — get the group
@@ -435,7 +435,7 @@ export const removeMember = async (c: Context) => {
     }
 
     await group.save();
-    await group.populate("participants", "name email profilePic");
+    await group.populate("participants", "name profilePic");
 
     // Remaining members' lists update; the removed member (no longer in the
     // group room) is told via their personal room so their own UI reacts.
@@ -766,14 +766,14 @@ export const getGroupMembers = async (c: Context) => {
 
     const group = await Group.findById(groupId).populate(
       "participants",
-      "name email profilePic status lastSeen"
+      "name username profilePic status lastSeen"
     );
 
     if (!group) return c.json({ error: "Group not found" }, 404);
 
-    // Membership check — the member list includes emails, so only participants
-    // (or the owner) may read it. Previously any authenticated user could
-    // enumerate any group's members by id.
+    // Membership check — only participants (or the owner) may read the member
+    // list. Previously any authenticated user could enumerate any group's
+    // members by id. (Members' emails are no longer included at all.)
     const isMember =
       group.owner?.toString() === userId ||
       (group.participants as any[]).some((p) => p._id.toString() === userId);
@@ -784,7 +784,7 @@ export const getGroupMembers = async (c: Context) => {
     const members = (group.participants as any[]).map((p) => ({
       _id: p._id,
       name: p.name,
-      email: p.email,
+      username: p.username ?? "",
       profilePic: p.profilePic,
       status: p.status,
       lastSeen: p.lastSeen,
@@ -863,8 +863,8 @@ export const getUserGroups = async (c: Context) => {
       participants: userObjectId,
       isGroupDM: true,
     })
-      .populate("participants", "name email profilePic")
-      .populate("owner", "name email profilePic")
+      .populate("participants", "name profilePic")
+      .populate("owner", "name profilePic")
       .sort({ updatedAt: -1 });
 
     return c.json({ success: true, groups });
@@ -931,8 +931,8 @@ export const getGroup = async (c: Context) => {
       // they go out together instead of as three sequential steps.
       const [, messages] = await Promise.all([
         group.populate([
-          { path: "participants", select: "name email profilePic status lastSeen" },
-          { path: "owner", select: "name email profilePic" },
+          { path: "participants", select: "name profilePic status lastSeen" },
+          { path: "owner", select: "name profilePic" },
         ]),
         // Excludes messages this user has "for-me" deleted from their own
         // view — same filter getGroupMessages applies; without it this
@@ -941,7 +941,7 @@ export const getGroup = async (c: Context) => {
         Message.find({ groupId: group._id, deletedFor: { $ne: userId } })
           .sort({ createdAt: -1 })
           .limit(50)
-          .populate("sender", "name email profilePic")
+          .populate("sender", "name profilePic")
           .lean(),
       ]);
       return c.json({ success: true, group: { ...group.toObject(), messages } });
@@ -1089,11 +1089,11 @@ export const sendMessage = async (c: Context) => {
           ? findByClientMessageId(groupId, userId, clientMessageId)
           : Promise.resolve(null)
       ),
-      deferFailure(User.findById(userId).select("name email profilePic")),
+      deferFailure(User.findById(userId).select("name profilePic")),
       deferFailure(
         replyToId
           ? Message.findById(replyToId)
-              .populate("sender", "name profilePic email")
+              .populate("sender", "name profilePic")
               
           : Promise.resolve(undefined)
       ),
@@ -1291,10 +1291,10 @@ const editGroupMessage = async (c: Context) => {
     // One populate call: on a saved document each `await doc.populate()`
     // runs its own query, so two calls were two sequential round trips.
     await message.populate([
-      { path: "sender", select: "name email profilePic" },
+      { path: "sender", select: "name profilePic" },
       {
         path: "replyTo",
-        populate: { path: "sender", select: "name profilePic email" },
+        populate: { path: "sender", select: "name profilePic" },
       },
     ]);
 
@@ -1638,10 +1638,10 @@ export const getGroupMessages = async (c: Context) => {
       Message.find(query)
         .sort({ _id: -1 })
         .limit(limit + 1)
-        .populate("sender", "name email profilePic username")
+        .populate("sender", "name profilePic username")
         .populate({
           path: "replyTo",
-          populate: { path: "sender", select: "name profilePic email" },
+          populate: { path: "sender", select: "name profilePic" },
         })
         .lean(),
     ]);

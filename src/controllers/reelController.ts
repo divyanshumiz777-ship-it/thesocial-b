@@ -18,6 +18,7 @@ import {
 } from "../lib/aiServiceClient.ts";
 import { canViewFullProfile } from "../lib/profilePrivacy.ts";
 import { canViewRelationships } from "./followController.ts";
+import { filterReelsVisibleTo } from "../lib/creatorVisibility.ts";
 import {
   forwardGenerateReelCaptions,
   forwardDeleteContent,
@@ -25,7 +26,7 @@ import {
   isChatServiceEnabled,
 } from "../lib/chatServiceClient.ts";
 import logger from "../lib/logger.ts";
-import { deriveVideoThumbnailUrl } from "../lib/cloudinary.ts";
+import { deriveVideoThumbnailUrl, isOwnCloudinaryUrl } from "../lib/cloudinary.ts";
 import { getProfileVisibility } from "../lib/profilePrivacy.ts";
 import { getAllowedOrigins } from "../lib/corsOrigins.ts";
 
@@ -320,6 +321,16 @@ export const resolvePersonalizedFeed = async (
   userId: string,
   limit: number,
 ): Promise<any[]> => {
+  // Both sources (recommendation service and heuristic fallback) rank by
+  // engagement/recency only, so blocks and profile privacy are enforced here,
+  // at the single exit, rather than trusted to either source.
+  return filterReelsVisibleTo(userId, await resolveUnfilteredFeed(userId, limit));
+};
+
+const resolveUnfilteredFeed = async (
+  userId: string,
+  limit: number,
+): Promise<any[]> => {
   if (isRecommendationServiceEnabled()) {
     try {
       // retries: 0 — fetchRecommendedFeed's own retry loop doesn't forward
@@ -494,6 +505,13 @@ export const createReel = async (c: Context) => {
         400,
       );
     }
+    // Only media our own upload endpoint produced (see isOwnCloudinaryUrl).
+    if (!isOwnCloudinaryUrl(videoUrl, ["video"])) {
+      return c.json({ error: "videoUrl must be a video uploaded to TheSocial" }, 400);
+    }
+    if (thumbnailUrl != null && thumbnailUrl !== "" && !isOwnCloudinaryUrl(thumbnailUrl, ["image", "video"])) {
+      return c.json({ error: "thumbnailUrl must be an image uploaded to TheSocial" }, 400);
+    }
     if (caption != null && (typeof caption !== "string" || caption.length > MAX_CAPTION_LENGTH)) {
       // Previously reached the schema's maxlength validator and came back as
       // a bare 500 "Failed to create reel" with no hint why.
@@ -625,7 +643,10 @@ export const getReelById = async (c: Context) => {
       .select("-captionsVtt")
       .populate("creator_id", "name profilePic");
 
-    if (!reel) {
+    // Same visibility rule as the creator's grid: a reel from someone who
+    // blocked you (or whose profile you may not see) reads as not found, not
+    // as "forbidden", so a share link doesn't confirm the reel exists.
+    if (!reel || (await filterReelsVisibleTo(c.get("user")?.id, [reel])).length === 0) {
       return c.json({ error: "Reel not found" }, 404);
     }
 

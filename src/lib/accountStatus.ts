@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import mongoose from "mongoose";
 import User from "../models/User.ts";
 import { Reel } from "../models/Reel.ts";
+import { forwardIngestDocument, isChatServiceEnabled } from "./chatServiceClient.ts";
 
 /**
  * Account lifecycle:
@@ -112,6 +113,8 @@ export async function reactivateIfDeactivated(user: {
   await user.save();
   await restoreReelsHiddenByDeactivation(id);
   markAccountStatus(id, "active");
+  // Deactivation removed the profile from the assistant's index.
+  if (isChatServiceEnabled()) void forwardIngestDocument("user", id);
 }
 
 // Deactivation hides a creator's reels by marking them deleted AND tagging

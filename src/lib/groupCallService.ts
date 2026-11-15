@@ -103,7 +103,7 @@ async function createGroupCallLogMessage(
     });
     const populatedMessage = await Message.findById(newMessage._id).populate({
       path: "sender",
-      select: "name profilePic email about",
+      select: "name profilePic about",
     });
 
     io.to(call.groupId.toString()).emit("groupMessage", {

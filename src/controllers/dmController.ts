@@ -56,10 +56,10 @@ async function findByClientMessageId(
   clientMessageId: string
 ) {
   return Message.findOne({ conversationId, sender: senderId, clientMessageId })
-    .populate({ path: "sender", select: "name profilePic email about" })
+    .populate({ path: "sender", select: "name profilePic about" })
     .populate({
       path: "replyTo",
-      populate: { path: "sender", select: "name profilePic email" },
+      populate: { path: "sender", select: "name profilePic" },
     });
 }
 
@@ -126,11 +126,11 @@ export const createDm = async (c: Context) => {
         User.findById(receiverId),
         isMemberDmBlocked(senderId, receiverId),
         Conversation.findOne({ participants: { $all: participants } }),
-        deferFailure(User.findById(senderId).select("name profilePic email about")),
+        deferFailure(User.findById(senderId).select("name profilePic about")),
         deferFailure(
           replyToId
             ? Message.findById(replyToId)
-                .populate({ path: "sender", select: "name profilePic email" })
+                .populate({ path: "sender", select: "name profilePic" })
                 
             : Promise.resolve(undefined)
         ),
@@ -462,7 +462,7 @@ export const findOrRestoreDm = async (c: Context) => {
 
     const populated = await Conversation.findById(conversation._id).populate({
       path: "participants",
-      select: "name email profilePic lastSeen settings",
+      select: "name profilePic lastSeen settings",
       match: { _id: { $ne: currentUserId } },
     });
     if (!populated) return c.json({ error: "Conversation not found" }, 404);
@@ -516,11 +516,11 @@ export const getDm = async (c: Context) => {
       return Message.find(messageQuery)
         .populate({
           path: "sender",
-          select: "name profilePic email about",
+          select: "name profilePic about",
         })
         .populate({
           path: "replyTo",
-          populate: { path: "sender", select: "name profilePic email" },
+          populate: { path: "sender", select: "name profilePic" },
         })
         .sort({ _id: -1 })
         .limit(limit + 1);
@@ -599,10 +599,10 @@ export const editMessage = async (c: Context) => {
         { content, edited: true },
         { new: true }
       )
-        .populate({ path: "sender", select: "name profilePic email about" })
+        .populate({ path: "sender", select: "name profilePic about" })
         .populate({
           path: "replyTo",
-          populate: { path: "sender", select: "name profilePic email" },
+          populate: { path: "sender", select: "name profilePic" },
         }),
       io
         ? Conversation.findById(conversationId).select("participants")
@@ -924,7 +924,7 @@ export const getHiddenConversations = async (c: Context) => {
     })
       .populate({
         path: "participants",
-        select: "name email profilePic lastSeen",
+        select: "name profilePic lastSeen",
         match: { _id: { $ne: userId } },
       })
       .sort({ updatedAt: -1 })
@@ -1070,7 +1070,7 @@ export const blockUser = async (c: Context) => {
 
   try {
     const userToBlock = await User.findById(userId).select(
-      "name email profilePic about"
+      "name profilePic about"
     );
     if (!userToBlock) {
       return c.json({ error: "User not found" }, 404);
@@ -1170,7 +1170,6 @@ export const blockUser = async (c: Context) => {
         blockedUser: {
           _id: userToBlock._id,
           name: userToBlock.name,
-          email: userToBlock.email,
           profilePic: userToBlock.profilePic,
           about: userToBlock.about,
         },
@@ -1193,7 +1192,7 @@ export const unblockUser = async (c: Context) => {
 
   try {
     const userToUnblock = await User.findById(userId).select(
-      "name email profilePic about"
+      "name profilePic about"
     );
     if (!userToUnblock) {
       return c.json({ error: "User not found" }, 404);
@@ -1278,7 +1277,6 @@ export const unblockUser = async (c: Context) => {
         unblockedUser: {
           _id: userToUnblock._id,
           name: userToUnblock.name,
-          email: userToUnblock.email,
           profilePic: userToUnblock.profilePic,
           about: userToUnblock.about,
         },
@@ -1297,7 +1295,7 @@ export const getBlockedUsers = async (c: Context) => {
   try {
     const user = await User.findById(currentUser.id).populate(
       "blockedUsers",
-      "name email profilePic about lastSeen"
+      "name username profilePic about lastSeen"
     );
 
     if (!user) {
@@ -1307,7 +1305,7 @@ export const getBlockedUsers = async (c: Context) => {
     const blockedUsers = (user.blockedUsers || []).map((blockedUser: any) => ({
       _id: blockedUser._id,
       name: blockedUser.name,
-      email: blockedUser.email,
+      username: blockedUser.username ?? "",
       profilePic: blockedUser.profilePic,
       about: blockedUser.about,
       lastSeen: blockedUser.lastSeen,
@@ -1350,7 +1348,7 @@ export const muteUser = async (c: Context) => {
 
   try {
     const userToMute = await User.findById(userId).select(
-      "name email profilePic about"
+      "name profilePic about"
     );
     if (!userToMute) {
       return c.json({ error: "User not found" }, 404);
@@ -1389,7 +1387,6 @@ export const muteUser = async (c: Context) => {
         mutedUser: {
           _id: userToMute._id,
           name: userToMute.name,
-          email: userToMute.email,
           profilePic: userToMute.profilePic,
           about: userToMute.about,
         },
@@ -1412,7 +1409,7 @@ export const unmuteUser = async (c: Context) => {
 
   try {
     const userToUnmute = await User.findById(userId).select(
-      "name email profilePic about"
+      "name profilePic about"
     );
     if (!userToUnmute) {
       return c.json({ error: "User not found" }, 404);
@@ -1453,7 +1450,6 @@ export const unmuteUser = async (c: Context) => {
         unmutedUser: {
           _id: userToUnmute._id,
           name: userToUnmute.name,
-          email: userToUnmute.email,
           profilePic: userToUnmute.profilePic,
           about: userToUnmute.about,
         },
@@ -1472,7 +1468,7 @@ export const getMutedUsers = async (c: Context) => {
   try {
     const user = await User.findById(currentUser.id).populate(
       "mutedUsers",
-      "name email profilePic about lastSeen"
+      "name username profilePic about lastSeen"
     );
 
     if (!user) {
@@ -1482,7 +1478,7 @@ export const getMutedUsers = async (c: Context) => {
     const mutedUsers = (user.mutedUsers || []).map((mutedUser: any) => ({
       _id: mutedUser._id,
       name: mutedUser.name,
-      email: mutedUser.email,
+      username: mutedUser.username ?? "",
       profilePic: mutedUser.profilePic,
       about: mutedUser.about,
       lastSeen: mutedUser.lastSeen,

@@ -194,7 +194,7 @@ async function createCallLogMessage(
 
     const populatedMessage = await Message.findById(newMessage._id).populate({
       path: "sender",
-      select: "name profilePic email about",
+      select: "name profilePic about",
     });
 
     const conversationIdStr = call.conversationId.toString();

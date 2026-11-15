@@ -12,6 +12,7 @@ import {
 import { getIoInstance } from "../config/socket.ts";
 import { invalidateAfterFollowChange } from "../lib/cacheInvalidation.ts";
 import { ACTIVE_ACCOUNT_FILTER, isInactiveAccount, inactiveAccountResponse } from "../lib/accountStatus.ts";
+import { canViewCreatorContent } from "../lib/creatorVisibility.ts";
 
 const PROFILE_CARD_FIELDS =
   "name username profilePic about verified settings.privacy.profileVisibility";
@@ -335,22 +336,31 @@ async function canViewRelationships(
 ): Promise<boolean> {
   if (targetId === viewerId) return true;
   const target = await User.findById(targetId).select(
-    "settings.privacy blockedUsers"
+    "settings.privacy blockedUsers accountStatus"
   );
   if (!target) return false;
-  if (await areBlocked(targetId, viewerId)) return false;
-
+  const blocked = await areBlocked(targetId, viewerId);
   const visibility = getProfileVisibility(target);
-  if (visibility === "public") return true;
 
-  const [isFollower, isFriend] = await Promise.all([
-    Follow.exists({ follower: viewerId, followee: targetId, status: "accepted" }),
-    User.exists({ _id: viewerId, friends: targetId }),
-  ]);
+  // Only restricted profiles need the relationship lookups.
+  const needsRelationship = !blocked && (visibility === "friends" || visibility === "followers");
+  const [isFollower, isFriend] = needsRelationship
+    ? await Promise.all([
+        Follow.exists({ follower: viewerId, followee: targetId, status: "accepted" }),
+        User.exists({ _id: viewerId, friends: targetId }),
+      ])
+    : [null, null];
 
-  if (visibility === "friends") return !!isFriend;
-  if (visibility === "followers") return !!isFollower || !!isFriend;
-  return false; // private
+  // Same decision feeds/explore use (lib/creatorVisibility.ts) — one rule.
+  return canViewCreatorContent({
+    viewerId,
+    creatorId: targetId,
+    visibility,
+    blocked,
+    isFriend: !!isFriend,
+    isFollower: !!isFollower,
+    accountStatus: (target as any).accountStatus,
+  });
 }
 
 function parseCursorPage(c: Context) {

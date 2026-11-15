@@ -26,6 +26,8 @@ import {
   invalidateAfterUserUpdate,
 } from "../lib/cacheInvalidation.ts";
 import type { AccountActionSchema } from "../lib/validators.ts";
+import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
+import { purgeRecommendationHistory } from "../lib/recommendationCleanup.ts";
 
 /**
  * Self-service account lifecycle (Settings → Account, web and Android):
@@ -38,8 +40,11 @@ import type { AccountActionSchema } from "../lib/validators.ts";
  * comments — attributed to "Deleted user", and erases everything that
  * identifies them: name, username, email, photo, bio, password, Google link,
  * 2FA secrets, friends, follows, push registrations, saved items,
- * notifications and recommendation history. The account document survives
- * only as an anonymous placeholder those kept messages point at.
+ * notifications, recommendation history (interactions, preferences and the
+ * raw reel-event log; events already queued in the length-capped Redis
+ * stream age out on their own) and their entries in the assistant's search
+ * index. The account document survives only as an anonymous placeholder
+ * those kept messages point at.
  */
 
 // 403, never 401, for a wrong password/code: the mobile client treats
@@ -95,6 +100,20 @@ async function loadForConfirmation(userId: string) {
   );
 }
 
+/**
+ * Drop the account from the AI assistant's search index: the profile
+ * (name, bio, status) and their notifications. Without this a deleted
+ * account stayed findable through the assistant — contradicting the privacy
+ * policy's "permanently erases your profile" — and a deactivated one kept
+ * showing up despite being hidden everywhere else. Fire-and-forget like every
+ * other index sync: Mongo is already committed, and the assistant also
+ * re-checks account status at query time. Reactivation re-indexes the
+ * profile (lib/accountStatus.ts reactivateIfDeactivated).
+ */
+function removeFromAssistantIndex(userId: string) {
+  if (isChatServiceEnabled()) void forwardDeleteContent("user", userId);
+}
+
 /** Ends every live session: sockets now, HTTP on the next request. */
 function signOutEverywhere(c: Context, userId: string, status: "deactivated" | "deleted") {
   markAccountStatus(userId, status);
@@ -126,6 +145,7 @@ export const deactivateAccount = async (
       PushSubscription.deleteMany({ user: new mongoose.Types.ObjectId(id) }),
     ]);
     await invalidateAfterUserUpdate(id).catch(() => {});
+    removeFromAssistantIndex(id);
 
     signOutEverywhere(c, id, "deactivated");
     return c.json({
@@ -266,6 +286,7 @@ export const deleteAccount = async (
       { strict: false },
     );
     signOutEverywhere(c, id, "deleted");
+    removeFromAssistantIndex(id);
 
     // 2. Unlink them from everyone else and erase personal records.
     const serverIds = await leaveAllServers(id);
@@ -283,6 +304,7 @@ export const deleteAccount = async (
       Notification.deleteMany({ $or: [{ recipient: uid }, { sender: uid }] }),
       UserReelInteraction.deleteMany({ user_id: uid }),
       UserReelPreference.deleteMany({ user_id: uid }),
+      purgeRecommendationHistory(id),
       // Reels hidden by an earlier deactivation come back as "Deleted user"
       // content, like everything else they posted.
       restoreReelsHiddenByDeactivation(id),

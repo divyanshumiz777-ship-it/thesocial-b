@@ -13,6 +13,8 @@ vi.mock("../src/lib/chatServiceClient.ts", () => ({
   isChatServiceEnabled: () => false,
   forwardDeleteContent: vi.fn(),
 }));
+const { canReadChannel } = vi.hoisted(() => ({ canReadChannel: vi.fn() }));
+vi.mock("../src/lib/roomAccess.ts", () => ({ canReadChannel }));
 
 import Message from "../src/models/Message.ts";
 import User from "../src/models/User.ts";
@@ -183,6 +185,23 @@ describe("getMessagesByChannelId (channel messages)", () => {
   // excluded messages the viewer had deleted "for me" — a for-me delete
   // would silently reappear on the very next fetch (reconnect resync,
   // remount, pagination).
+  beforeEach(() => {
+    canReadChannel.mockReset();
+    canReadChannel.mockResolvedValue(true);
+  });
+
+  it("404s without reading anything when the viewer can't read the channel", async () => {
+    canReadChannel.mockResolvedValue(false);
+    (Message.find as any).mockClear();
+
+    const { c, calls } = mockChannelReadContext(OTHER_USER_ID);
+    await getMessagesByChannelId(c);
+
+    expect(canReadChannel).toHaveBeenCalledWith(CHANNEL_ID, OTHER_USER_ID);
+    expect(calls.at(-1)?.status).toBe(404);
+    expect(Message.find).not.toHaveBeenCalled();
+  });
+
   it("excludes messages the viewer deleted for-me from the query filter", async () => {
     (User.findById as any).mockReturnValue({ select: () => ({ lean: async () => ({ blockedUsers: [] }) }) });
     (User.find as any).mockReturnValue({ lean: async () => [] });

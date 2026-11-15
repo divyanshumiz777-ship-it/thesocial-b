@@ -146,3 +146,18 @@ describe("buildProfileView — the single entry point every controller uses", ()
     expect((view as any).about).toBeUndefined();
   });
 });
+
+describe("email exposure", () => {
+  it("fullProfileView omits the email unless explicitly for the owner", () => {
+    const raw = userWith("public", { email: "someone@example.com" });
+    expect((fullProfileView(raw) as any).email).toBeUndefined();
+    expect((fullProfileView(raw, { includeEmail: true }) as any).email).toBe("someone@example.com");
+  });
+
+  it("buildProfileView includes the email only when the viewer is the profile owner", () => {
+    const raw = userWith("public", { email: "someone@example.com" });
+    expect((buildProfileView(raw, { viewerId: VIEWER_ID }) as any).email).toBeUndefined();
+    const ownerId = raw._id.toString();
+    expect((buildProfileView(raw, { viewerId: ownerId }) as any).email).toBe("someone@example.com");
+  });
+});

@@ -15,6 +15,11 @@ import {
 } from "../controllers/reelController.ts";
 import { getColdStartFeed } from "../lib/reelRecommendation.ts";
 import { authMiddleware } from "../middleware/authMiddleware.ts";
+import { filterReelsVisibleTo } from "../lib/creatorVisibility.ts";
+
+/** Every list below ranks by engagement or recency only; blocks and profile
+ * privacy are applied on the way out (lib/creatorVisibility.ts). */
+const visibleTo = <T,>(c: Context, reels: T[]) => filterReelsVisibleTo(c.get("user")?.id, reels);
 
 export const reelRouter = new Hono();
 
@@ -82,12 +87,12 @@ reelRouter.post("/feed/cold-start/:userId", async (c: Context) => {
     if (!isSelf(c, userId)) return c.json({ error: "Forbidden" }, 403);
     const { interests, language, limit } = (await c.req.json().catch(() => null)) ?? {};
 
-    const feed = await getColdStartFeed(
+    const feed = await visibleTo(c, await getColdStartFeed(
       userId,
       Array.isArray(interests) ? interests.filter((t: unknown) => typeof t === "string") : [],
       typeof language === "string" ? language : "en",
       Math.min(Math.max(Number(limit) || 20, 1), 50),
-    );
+    ));
 
     return c.json(
       {
@@ -125,8 +130,10 @@ reelRouter.get("/explore/trending", async (c: Context) => {
       .limit(limit + 1)
       .select("-captionsVtt")
       .populate("creator_id", "name profilePic");
+    // hasMore from the raw page: filtering can shrink a page without the list
+    // having run out.
     const hasMore = rows.length > limit;
-    const trendingReels = hasMore ? rows.slice(0, limit) : rows;
+    const trendingReels = await visibleTo(c, hasMore ? rows.slice(0, limit) : rows);
 
     return c.json(
       {
@@ -163,7 +170,7 @@ reelRouter.get("/explore/tag/:tag", async (c: Context) => {
       .select("-captionsVtt")
       .populate("creator_id", "name profilePic");
     const hasMore = rows.length > limit;
-    const tagReels = hasMore ? rows.slice(0, limit) : rows;
+    const tagReels = await visibleTo(c, hasMore ? rows.slice(0, limit) : rows);
 
     return c.json(
       {
@@ -203,7 +210,7 @@ reelRouter.get("/explore/all", async (c: Context) => {
 
     return c.json(
       {
-        reels: allReels,
+        reels: await visibleTo(c, allReels),
         pagination: {
           total,
           page,
@@ -256,7 +263,7 @@ reelRouter.get("/trending/24h", async (c: Context) => {
     const limit = parseLimit(c, 10);
 
     const { getTrendingReels24h } = await import("../lib/reelAnalytics.ts");
-    const reels = await getTrendingReels24h(limit);
+    const reels = await visibleTo(c, await getTrendingReels24h(limit));
 
     return c.json({ reels, count: reels.length }, 200);
   } catch (error) {
@@ -274,7 +281,10 @@ reelRouter.post("/search", async (c: Context) => {
     }
 
     const { searchReels } = await import("../lib/reelAnalytics.ts");
-    const reels = await searchReels(query, filters, Math.min(Math.max(Number(limit) || 20, 1), 50));
+    const reels = await visibleTo(
+      c,
+      await searchReels(query, filters, Math.min(Math.max(Number(limit) || 20, 1), 50)),
+    );
 
     return c.json({ reels, count: reels.length }, 200);
   } catch (error) {

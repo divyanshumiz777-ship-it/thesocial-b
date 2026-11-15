@@ -304,7 +304,9 @@ export const getMessages = async (c: Context) => {
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
-      .populate("sender");
+      // Explicit projection: a bare populate("sender") returned each sender's
+      // whole User document (email, friends, blockedUsers, settings, …).
+      .populate("sender", "name profilePic username");
     return c.json({ messages });
   } catch (error) {
     console.error("Error fetching messages:", error);

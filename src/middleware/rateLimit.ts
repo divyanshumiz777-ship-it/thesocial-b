@@ -51,6 +51,10 @@ return count
 // Route-class limits
 function getLimit(path: string): { window: number; max: number } {
   if (path.startsWith("/api/v1/auth/")) return { window: 60_000, max: 10 };
+  // Every assistant chat/search is an LLM or embedding call against one
+  // shared provider quota — far tighter than the general API budget.
+  if (path.startsWith("/api/v1/assistant/") && !path.startsWith("/api/v1/assistant/capabilities"))
+    return { window: 60_000, max: 20 };
   // Razorpay's own signature verification (inside handleRazorpayWebhook) is
   // the real gate here — a per-IP cap tuned for a browser client would risk
   // dropping legitimate webhook deliveries during a burst of renewal events
