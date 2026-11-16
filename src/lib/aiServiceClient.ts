@@ -56,6 +56,14 @@ export interface InternalCallOptions {
    * long enough to span that window, not a longer per-attempt timeout.
    */
   retryDelayMs?: number;
+  /**
+   * Total wall-clock budget across all attempts and backoff, in ms. Each
+   * attempt's timeout is capped to what's left, and no retry is started once
+   * the budget can't cover its backoff — so a long per-attempt timeout (needed
+   * to ride out a cold boot) can't stack into a request that hangs for many
+   * minutes when the service is genuinely down. Unset = no overall cap.
+   */
+  deadlineMs?: number;
 }
 
 export interface InternalCallResult<T> {
@@ -133,7 +141,11 @@ export async function callInternalService<T = unknown>(
     timeoutMs = DEFAULT_TIMEOUT_MS,
     retries = 0,
     retryDelayMs = 500,
+    deadlineMs,
   } = options;
+  const startedAt = Date.now();
+  const remainingMs = () =>
+    deadlineMs === undefined ? Number.POSITIVE_INFINITY : deadlineMs - (Date.now() - startedAt);
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -149,8 +161,10 @@ export async function callInternalService<T = unknown>(
   };
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const attemptBudget = Math.min(timeoutMs, remainingMs());
+    if (attemptBudget <= 0) break;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), attemptBudget);
 
     try {
       const response = await fetch(`${baseUrl}${path}`, {
@@ -201,7 +215,10 @@ export async function callInternalService<T = unknown>(
       clearTimeout(timer);
     }
 
-    await new Promise((resolve) => setTimeout(resolve, retryDelayMs * (attempt + 1)));
+    const delay = retryDelayMs * (attempt + 1);
+    // Not worth sleeping into a retry that would have (almost) no time left.
+    if (remainingMs() <= delay + 1_000) break;
+    await new Promise((resolve) => setTimeout(resolve, delay));
   }
 
   recordFailure(baseUrl);

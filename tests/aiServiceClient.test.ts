@@ -93,3 +93,73 @@ describe("fetchRecommendedFeed — gateway → rec service", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
+
+describe("callInternalService — cold-start budget", () => {
+  const hang = () =>
+    vi.fn(
+      (_url: string, init: any) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+    );
+
+  it("a held request (Render HANG cold start) is answered within one long attempt", async () => {
+    ENABLE();
+    // Responds after 300ms, like an instance that finishes booting mid-request.
+    const fetchSpy = vi.fn(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ ok: true, status: 200, json: async () => ({ up: true }) }), 300),
+        ),
+    );
+    vi.stubGlobal("fetch", fetchSpy);
+    const { callInternalService } = await loadClient();
+    const res = await callInternalService("http://chat:8002", "/x", {
+      timeoutMs: 1_000,
+      retries: 3,
+      retryDelayMs: 10,
+      deadlineMs: 2_000,
+    });
+    expect(res.ok).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("caps each attempt to the remaining deadline and stops retrying when it runs out", async () => {
+    ENABLE();
+    const fetchSpy = hang();
+    vi.stubGlobal("fetch", fetchSpy);
+    const { callInternalService } = await loadClient();
+    const started = Date.now();
+    const res = await callInternalService("http://chat:8002", "/x", {
+      timeoutMs: 10_000, // far longer than the deadline
+      retries: 5,
+      retryDelayMs: 50,
+      deadlineMs: 400,
+    });
+    const elapsed = Date.now() - started;
+    expect(res.ok).toBe(false);
+    expect(elapsed).toBeLessThan(1_500); // never waited the 10s per-attempt timeout
+    expect(fetchSpy).toHaveBeenCalledTimes(1); // no room left for a retry
+  });
+
+  it("retries fast 502s (Render FAST-502 cold start) until the service answers", async () => {
+    ENABLE();
+    let calls = 0;
+    const fetchSpy = vi.fn(async () => {
+      calls += 1;
+      return calls < 3
+        ? { ok: false, status: 502, json: async () => ({}) }
+        : { ok: true, status: 200, json: async () => ({ up: true }) };
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+    const { callInternalService } = await loadClient();
+    const res = await callInternalService("http://chat:8002", "/x", {
+      timeoutMs: 1_000,
+      retries: 6,
+      retryDelayMs: 20,
+      deadlineMs: 5_000,
+    });
+    expect(res.ok).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+});

@@ -40,28 +40,44 @@ const CHAT_URL = aiServiceConfig.chatUrl;
  * boot when attempts fast-fail — mode 1). Cold-boot duration is a property
  * of the SERVICE, not the endpoint, so the timeout is uniform across all
  * endpoints rather than differentiated — a warm capabilities/search/conv
- * call still returns in a few seconds; the 60s is only the ceiling for the
- * cold-boot-held case. The circuit breaker in aiServiceClient.ts caps the
- * aggregate cost if the service is genuinely down (opens after 8 failures).
+ * call still returns in a few seconds; the long timeout is only the ceiling
+ * for the cold-boot-held case.
  *
- * RETRIES=2 (~30s total backoff: 10s + 20s) was observed in production to be
- * too short for a fast-502 cold start (Render's edge instantly rejecting
- * while the instance is spun down) — all 3 attempts failed within the ~30s
- * window while the instance was still booting, matching this module's own
- * documented "~20-40s typical, up to ~100s observed" boot range. RETRIES=3
- * extended the fast-502 survival window to ~60s (10s + 20s + 30s), which
- * still wasn't enough for a real request observed to 502 out at that ceiling
- * while the instance was still booting past its typical range. RETRIES=4
- * extends the window to ~100s (10s + 20s + 30s + 40s), matching the full
- * documented worst-case boot time instead of only the typical case — the
- * retried attempts also aren't wasted work even in the HANGING failure mode:
- * Render's boot is a server-side process that keeps progressing regardless
- * of whether an earlier attempt gave up waiting, so a later attempt reaches
- * an instance further along in its own boot, not a fresh cold start.
+ * Budget (2026-11-16 — cold boots now take 60s or more):
+ *   - per attempt: 120s, longer than a cold boot, so in the HANG mode a single
+ *     attempt is held until the instance is up and then answered;
+ *   - retries: backoff 8s, 16s, 24s, 32s, 40s… (linear), so in the FAST-502
+ *     mode attempts land at ~0, 8, 24, 48, 80 and 120s — spanning a boot of up
+ *     to ~2 minutes;
+ *   - a TOTAL deadline caps the whole thing: 150s for anything a person is
+ *     waiting on (the apps wait 165s, so the gateway always answers first),
+ *     5 minutes for background work nobody waits on (indexing, captions,
+ *     summaries). Without it, 120s attempts plus retries could hold a request
+ *     for 10+ minutes when the service is actually down.
+ * The circuit breaker in aiServiceClient.ts still caps the aggregate cost if
+ * the service is genuinely down (opens after 8 failures).
  */
-const REQUEST_TIMEOUT_MS = 60_000;
-const RETRIES = 4;
-const RETRY_DELAY_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 120_000;
+const RETRIES = 6;
+const RETRY_DELAY_MS = 8_000;
+const USER_FACING_DEADLINE_MS = 150_000;
+const BACKGROUND_DEADLINE_MS = 300_000;
+
+/** For calls a person is waiting on (chat, search, digest, palette). */
+const USER_FACING_BUDGET = {
+  timeoutMs: REQUEST_TIMEOUT_MS,
+  retries: RETRIES,
+  retryDelayMs: RETRY_DELAY_MS,
+  deadlineMs: USER_FACING_DEADLINE_MS,
+} as const;
+
+/** For fire-and-forget calls nobody waits on. */
+const BACKGROUND_BUDGET = {
+  timeoutMs: REQUEST_TIMEOUT_MS,
+  retries: RETRIES,
+  retryDelayMs: RETRY_DELAY_MS,
+  deadlineMs: BACKGROUND_DEADLINE_MS,
+} as const;
 
 // ── Response type definitions ─────────────────────────────────────────────────
 
@@ -158,9 +174,7 @@ export async function forwardChat(
       method: "POST",
       body: { user_id: userId, ...body },
       userId,
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      retries: RETRIES,
-      retryDelayMs: RETRY_DELAY_MS,
+      ...USER_FACING_BUDGET,
     }
   );
   return result.ok && result.data ? result.data : null;
@@ -177,9 +191,7 @@ export async function forwardSearch(
       method: "POST",
       body: { user_id: userId, ...body },
       userId,
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      retries: RETRIES,
-      retryDelayMs: RETRY_DELAY_MS,
+      ...USER_FACING_BUDGET,
     }
   );
   return result.ok && result.data ? result.data : null;
@@ -191,7 +203,7 @@ export async function forwardGetConversations(
   const result = await callInternalService<ConversationsResponse>(
     CHAT_URL,
     "/internal/v1/conversations",
-    { method: "GET", userId, timeoutMs: REQUEST_TIMEOUT_MS, retries: RETRIES, retryDelayMs: RETRY_DELAY_MS }
+    { method: "GET", userId, ...USER_FACING_BUDGET }
   );
   return result.ok && result.data ? result.data : null;
 }
@@ -203,7 +215,7 @@ export async function forwardGetConversation(
   const result = await callInternalService<ConversationResponse>(
     CHAT_URL,
     `/internal/v1/conversations/${encodeURIComponent(conversationId)}`,
-    { method: "GET", userId, timeoutMs: REQUEST_TIMEOUT_MS, retries: RETRIES, retryDelayMs: RETRY_DELAY_MS }
+    { method: "GET", userId, ...USER_FACING_BUDGET }
   );
   return result.ok && result.data ? result.data : null;
 }
@@ -214,7 +226,7 @@ export async function forwardGetCapabilities(
   const result = await callInternalService<CapabilitiesResponse>(
     CHAT_URL,
     "/internal/v1/capabilities",
-    { method: "GET", userId, timeoutMs: REQUEST_TIMEOUT_MS, retries: RETRIES, retryDelayMs: RETRY_DELAY_MS }
+    { method: "GET", userId, ...USER_FACING_BUDGET }
   );
   return result.ok && result.data ? result.data : null;
 }
@@ -240,9 +252,7 @@ export async function forwardDeleteContent(
     {
       method: "POST",
       body: { scope, id, source_type: sourceType },
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      retries: RETRIES,
-      retryDelayMs: RETRY_DELAY_MS,
+      ...BACKGROUND_BUDGET,
     }
   );
   return result.ok;
@@ -276,9 +286,7 @@ export async function forwardIngestDocument(
     {
       method: "POST",
       body: { source_type: sourceType, id },
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      retries: RETRIES,
-      retryDelayMs: RETRY_DELAY_MS,
+      ...BACKGROUND_BUDGET,
     }
   );
   return result.ok;
@@ -301,7 +309,7 @@ export function syncUserToAssistantIndex(userId: string): void {
 // deliberately does NOT use the cold-start-survival timeout/retry budget
 // every other forwarder in this file uses. A single slow/failed chunk
 // should drop and let the next one (already on its way regardless) carry
-// on, rather than piling up multiple in-flight 60s-timeout retries against
+// on, rather than piling up multiple in-flight long-timeout retries against
 // a possibly-cold instance while new chunks keep arriving every few seconds.
 const TRANSCRIBE_TIMEOUT_MS = 12_000;
 const TRANSCRIBE_RETRIES = 0;
@@ -340,9 +348,7 @@ export async function forwardTranscribeAudio(
 export async function warmChatService(): Promise<void> {
   await callInternalService(CHAT_URL, "/internal/v1/ping", {
     method: "GET",
-    timeoutMs: REQUEST_TIMEOUT_MS,
-    retries: RETRIES,
-    retryDelayMs: RETRY_DELAY_MS,
+    ...BACKGROUND_BUDGET,
   });
 }
 
@@ -363,9 +369,7 @@ export async function forwardSummarizeVoiceSession(body: {
     {
       method: "POST",
       body,
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      retries: RETRIES,
-      retryDelayMs: RETRY_DELAY_MS,
+      ...BACKGROUND_BUDGET,
     }
   );
   return result.ok && result.data ? result.data : null;
@@ -393,9 +397,7 @@ export async function forwardModerationTriage(body: {
     {
       method: "POST",
       body,
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      retries: RETRIES,
-      retryDelayMs: RETRY_DELAY_MS,
+      ...BACKGROUND_BUDGET,
     }
   );
   return result.ok && result.data ? result.data : null;
@@ -438,9 +440,7 @@ export async function forwardCatchMeUpDigest(
       method: "POST",
       body: { since },
       userId,
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      retries: RETRIES,
-      retryDelayMs: RETRY_DELAY_MS,
+      ...USER_FACING_BUDGET,
     }
   );
   return result.ok && result.data ? result.data : null;
@@ -464,9 +464,7 @@ export async function forwardGenerateReelCaptions(
     {
       method: "POST",
       body: { video_url: videoUrl },
-      timeoutMs: REQUEST_TIMEOUT_MS,
-      retries: RETRIES,
-      retryDelayMs: RETRY_DELAY_MS,
+      ...BACKGROUND_BUDGET,
     }
   );
   return result.ok && result.data ? result.data : null;
