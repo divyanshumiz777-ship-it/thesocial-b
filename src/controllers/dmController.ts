@@ -532,9 +532,19 @@ export const getDm = async (c: Context) => {
     // scroll-up used to wait on the conversation read first). It's only used
     // when no cutoff applies; otherwise it's discarded and re-queried with
     // it, and nothing is returned before the participant check.
-    const [conversation, speculativePage] = await Promise.all([
+    // On the first page, also the viewer's own read marker: the app places
+    // its "New messages" divider from it. (Clients mark the chat read a beat
+    // AFTER this first fetch, so this is still the pre-open position.)
+    const [conversation, speculativePage, readStatus] = await Promise.all([
       Conversation.findById(conversationId).select("participants deletedAt"),
       fetchPage(),
+      cursor
+        ? Promise.resolve(null)
+        : Promise.resolve(
+            ConversationReadStatus.findOne({ user: user?.id, conversation: conversationId }).select(
+              "lastReadAt",
+            ),
+          ).catch(() => null),
     ]);
     if (!conversation) return c.json({ error: "Conversation not found" }, 404);
 
@@ -556,7 +566,13 @@ export const getDm = async (c: Context) => {
     const nextCursor = hasMore ? trimmed[trimmed.length - 1]._id : null;
 
     return c.json(
-      { messages: trimmed.reverse(), nextCursor, hasMore },
+      {
+        messages: trimmed.reverse(),
+        nextCursor,
+        hasMore,
+        // First page only; null = never read this conversation.
+        ...(cursor ? {} : { lastReadAt: readStatus?.lastReadAt ?? null }),
+      },
       200
     );
   } catch (error) {

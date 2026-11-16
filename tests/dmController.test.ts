@@ -360,6 +360,39 @@ describe("getDm", () => {
     expect(calls[0].body.messages).toHaveLength(50);
     expect(calls[0].body.nextCursor).toBe("msg-1");
   });
+
+  // The app places its "New messages" divider from this — it must be the
+  // caller's OWN marker, on the first page only.
+  it("returns the caller's lastReadAt with the first page only", async () => {
+    const readAt = new Date("2026-11-16T10:00:00Z");
+    (Conversation.findById as any).mockReturnValue(
+      selectResolves({ _id: CONV_ID, participants: [ME, FRIEND], deletedAt: new Map() })
+    );
+    (Message.find as any).mockReturnValue(chainable([]));
+    (ConversationReadStatus.findOne as any).mockReturnValue(selectResolves({ lastReadAt: readAt }));
+
+    const first = mockContext({ params: { conversationId: CONV_ID } });
+    await getDm(first.c);
+    expect(first.calls[0].body.lastReadAt).toEqual(readAt);
+    expect(ConversationReadStatus.findOne).toHaveBeenCalledWith({ user: ME, conversation: CONV_ID });
+
+    (ConversationReadStatus.findOne as any).mockClear();
+    const later = mockContext({ params: { conversationId: CONV_ID }, query: { cursor: "507f1f77bcf86cd799439aaa" } });
+    await getDm(later.c);
+    expect("lastReadAt" in later.calls[0].body).toBe(false);
+    expect(ConversationReadStatus.findOne).not.toHaveBeenCalled();
+  });
+
+  it("lastReadAt is null when the caller has never read the conversation", async () => {
+    (Conversation.findById as any).mockReturnValue(
+      selectResolves({ _id: CONV_ID, participants: [ME, FRIEND], deletedAt: new Map() })
+    );
+    (Message.find as any).mockReturnValue(chainable([]));
+    (ConversationReadStatus.findOne as any).mockReturnValue(selectResolves(null));
+    const { c, calls } = mockContext({ params: { conversationId: CONV_ID } });
+    await getDm(c);
+    expect(calls[0].body.lastReadAt).toBeNull();
+  });
 });
 
 describe("getConversationTheme", () => {

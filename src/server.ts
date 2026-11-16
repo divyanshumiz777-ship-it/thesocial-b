@@ -1017,14 +1017,26 @@ async function startServer() {
         }
       });
 
+      // The name shown in "<name> is typing" comes from the account, not the
+      // client: mobile used to send the account's EMAIL as its name, and any
+      // client could claim any name. Looked up once per connection.
+      let typingDisplayName: Promise<string> | null = null;
+      const getTypingDisplayName = () =>
+        (typingDisplayName ??= User.findById(connectedUserId)
+          .select("name")
+          .lean()
+          .then((u: { name?: string } | null) => u?.name?.trim() || "Someone")
+          .catch(() => "Someone"));
+
       socket.on(
         "typing:start",
-        (data: { roomId: string; userId: string; userName?: string }) => {
+        async (data: { roomId: string; userId: string; userName?: string }) => {
           try {
             if (!checkRate("typing:start")) return;
-            const { roomId, userName } = data ?? ({} as typeof data);
+            const { roomId } = data ?? ({} as typeof data);
             if (!roomId || !socket.rooms.has(roomId)) return;
             const userId = connectedUserId;
+            const userName = await getTypingDisplayName();
             const key = `${roomId}-${userId}`;
             clearTimeout(typingTimeouts.get(key));
             typingTimeouts.set(
@@ -1037,7 +1049,7 @@ async function startServer() {
             // FIX: socket.to() excludes sender, preventing echo
             socket.to(roomId).emit("typing:start", {
               userId,
-              userName: typeof userName === "string" && userName ? userName.slice(0, 64) : "User",
+              userName,
               timestamp: Date.now(),
             });
           } catch {
