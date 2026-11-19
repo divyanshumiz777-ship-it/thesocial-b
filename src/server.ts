@@ -392,7 +392,13 @@ async function startServer() {
         if (!channel) return denied;
         const [server, isMember] = await Promise.all([
           DiscordServer.findById(channel.server).select("owner").lean(),
-          ServerMember.exists({ server: channel.server, user: userId }).catch(() => null),
+          // A ban keeps the ServerMember row (banned.isBanned) — a plain
+          // exists() let banned members keep joining voice.
+          ServerMember.exists({
+            server: channel.server,
+            user: userId,
+            "banned.isBanned": { $ne: true },
+          }).catch(() => null),
         ]);
         if (!server) return denied;
         const transcriptionEnabled = !!channel.transcriptionEnabled;
@@ -741,6 +747,29 @@ async function startServer() {
     // ── Connection handler ────────────────────────────────────────────────────
 
     io.on("connection", (socket) => {
+      // Socket.IO runs listeners inside process.nextTick, so a handler that
+      // throws synchronously (e.g. destructuring a missing payload — one
+      // `socket.emit("voice:consent-revoke")` did exactly that) became an
+      // uncaughtException, and the handler below exits the process: any
+      // signed-in user could take the whole backend down with one emit.
+      // Every listener registered on this socket is wrapped so a sync throw
+      // or async rejection is logged and contained. Safe because nothing in
+      // this file removes socket listeners (no off/removeListener).
+      const rawOn = socket.on.bind(socket);
+      socket.on = ((event: string, listener: (...args: unknown[]) => unknown) =>
+        rawOn(event, (...args: unknown[]) => {
+          try {
+            const result = listener(...args);
+            if (result && typeof (result as Promise<unknown>).catch === "function") {
+              (result as Promise<unknown>).catch((err) =>
+                console.error(`[socket] "${event}" handler failed:`, err),
+              );
+            }
+          } catch (err) {
+            console.error(`[socket] "${event}" handler threw:`, err);
+          }
+        })) as typeof socket.on;
+
       let connectedUserId: string = socket.data.userId as string;
       const joinedRooms = new Set<string>();
       // Rooms this socket actually entered as a VOICE participant via
@@ -835,6 +864,9 @@ async function startServer() {
             if (!entry) return;
             if (!["online", "idle", "dnd"].includes(data?.status)) return;
             if (entry.status === data.status) return;
+            // Each change is an io.emit to EVERY connected client — a client
+            // toggling idle/online in a loop was an unthrottled broadcast.
+            if (!checkRate("presence:self-status")) return;
             entry.status = data.status;
             io.emit("presence:update", {
               userId: connectedUserId,
@@ -1047,9 +1079,14 @@ async function startServer() {
               }, 3000),
             );
             // FIX: socket.to() excludes sender, preventing echo
+            // roomId lets clients ignore typing from a room they're still
+            // joined to but not looking at — rooms are kept after a chat is
+            // closed, so "Bob is typing" in group G showed up in the header
+            // of a DM with Alice.
             socket.to(roomId).emit("typing:start", {
               userId,
               userName,
+              roomId,
               timestamp: Date.now(),
             });
           } catch {
@@ -1072,116 +1109,18 @@ async function startServer() {
         }
       });
 
-      // ── Friend event relay ──────────────────────────────────────────────────
+      // ── Friend / status events ──────────────────────────────────────────────
       //
-      // The REST controllers (friendController) already emit the canonical
-      // snake_case events (friend_request_received, friend_request_accepted,
-      // friend_request_rejected, friend_removed) directly to user rooms via
-      // io.to(userId). Those work without any relay here.
-      //
-      // These handlers relay CLIENT-EMITTED socket events (e.g. from
-      // emitFriendRequestSent in useFriendSocket) under the SAME snake_case
-      // names so the frontend only needs one set of listeners.
-
-      socket.on(
-        "friend:request-sent",
-        (data: {
-          senderId: string;
-          receiverId: string;
-          senderName: string;
-          senderProfilePic?: string;
-        }) => {
-          try {
-            if (!data.receiverId) return;
-            // Relay under the canonical name the frontend listens for
-            io.to(data.receiverId).emit("friend_request_received", {
-              friendRequest: {
-                sender: {
-                  _id: data.senderId,
-                  name: data.senderName,
-                  profilePic: data.senderProfilePic,
-                },
-              },
-              senderId: data.senderId,
-              senderName: data.senderName,
-              senderProfilePic: data.senderProfilePic,
-              timestamp: Date.now(),
-            });
-          } catch {
-            /* non-fatal */
-          }
-        },
-      );
-
-      socket.on(
-        "friend:request-accepted",
-        (data: {
-          userId: string;
-          friendId: string;
-          userName: string;
-          friendName: string;
-        }) => {
-          try {
-            // Relay under canonical name
-            if (data.userId) {
-              io.to(data.userId).emit("friend_request_accepted", {
-                newFriend: { _id: data.friendId, name: data.friendName },
-                friendId: data.friendId,
-              });
-            }
-            if (data.friendId) {
-              io.to(data.friendId).emit("friend_request_accepted", {
-                newFriend: { _id: data.userId, name: data.userName },
-                friendId: data.userId,
-              });
-            }
-          } catch {
-            /* non-fatal */
-          }
-        },
-      );
-
-      socket.on(
-        "friend:removed",
-        (data: { userId: string; friendId: string }) => {
-          try {
-            if (data.userId) {
-              io.to(data.userId).emit("friend_removed", {
-                friendId: data.friendId,
-              });
-            }
-            if (data.friendId) {
-              io.to(data.friendId).emit("friend_removed", {
-                friendId: data.userId,
-              });
-            }
-          } catch {
-            /* non-fatal */
-          }
-        },
-      );
-
-      // ── Presence / status ───────────────────────────────────────────────────
-
-      socket.on(
-        "user:status-changed",
-        (data: {
-          userId: string;
-          status: "online" | "idle" | "dnd" | "offline";
-          customStatus?: string;
-        }) => {
-          try {
-            io.emit("user:status-updated", {
-              userId: data.userId,
-              status: data.status,
-              customStatus: data.customStatus,
-              timestamp: Date.now(),
-            });
-          } catch {
-            /* non-fatal */
-          }
-        },
-      );
+      // Deliberately NO client-emitted relays here. There used to be four
+      // (friend:request-sent, friend:request-accepted, friend:removed,
+      // user:status-changed) that re-broadcast whatever the client sent:
+      // any socket could forge a friend request "from" anyone into any user's
+      // room, or set ANY user's displayed status/custom-status text on every
+      // connected client via io.emit. The REST controllers already emit the
+      // canonical events with server-verified identities
+      // (friendController: friend_request_received / _accepted / friend_removed;
+      // featureController: user:status-updated), so the relays only ever
+      // duplicated those. Old web clients still emit them; they're ignored.
 
       // NOTE: profile-change broadcasting is server-authoritative (see
       // lib/profileBroadcast.ts, called from updateProfile/editUser) — there
@@ -1268,9 +1207,26 @@ async function startServer() {
       // knowing its channelId), and (2) `from` is server-stamped rather
       // than trusted from the payload, for the same impersonation reason
       // as webrtc:join above.
+      // Signaling may only target a voice channel this socket joined through
+      // webrtc:join, or a DM/group call room (joined inside the call
+      // services, so never recorded in joinedRooms). Room membership alone
+      // wasn't enough: every client sits in "global", its server rooms and
+      // text-channel/DM rooms, so a client could pump `{...data}` payloads
+      // (up to 1MB each) into a room shared with every connected user.
+      const isSignalingRoom = (roomId: unknown): roomId is string =>
+        typeof roomId === "string" &&
+        socket.rooms.has(roomId) &&
+        (voiceRooms.has(roomId) ||
+          (!joinedRooms.has(roomId) &&
+            roomId !== connectedUserId &&
+            roomId !== socket.id &&
+            roomId !== "global" &&
+            roomId !== "admin-live" &&
+            !roomId.includes(":")));
+
       socket.on("webrtc:offer", (data: any) => {
         try {
-          if (!data?.channelId || !socket.rooms.has(data.channelId)) return;
+          if (!isSignalingRoom(data?.channelId)) return;
           io.to(data.channelId).emit("webrtc:offer", { ...data, from: connectedUserId });
         } catch {
           /* */
@@ -1278,7 +1234,7 @@ async function startServer() {
       });
       socket.on("webrtc:answer", (data: any) => {
         try {
-          if (!data?.channelId || !socket.rooms.has(data.channelId)) return;
+          if (!isSignalingRoom(data?.channelId)) return;
           io.to(data.channelId).emit("webrtc:answer", { ...data, from: connectedUserId });
         } catch {
           /* */
@@ -1286,7 +1242,7 @@ async function startServer() {
       });
       socket.on("webrtc:ice-candidate", (data: any) => {
         try {
-          if (!data?.channelId || !socket.rooms.has(data.channelId)) return;
+          if (!isSignalingRoom(data?.channelId)) return;
           io.to(data.channelId).emit("webrtc:ice-candidate", { ...data, from: connectedUserId });
         } catch {
           /* */
@@ -1299,7 +1255,7 @@ async function startServer() {
       // video tile is now a screen share, for the "X is sharing" UI.
       socket.on("webrtc:screen-share-started", (data: any) => {
         try {
-          if (!data?.channelId || !socket.rooms.has(data.channelId)) return;
+          if (!isSignalingRoom(data?.channelId)) return;
           io.to(data.channelId).emit("webrtc:screen-share-started", {
             channelId: data.channelId,
             userId: connectedUserId,
@@ -1310,7 +1266,7 @@ async function startServer() {
       });
       socket.on("webrtc:screen-share-stopped", (data: any) => {
         try {
-          if (!data?.channelId || !socket.rooms.has(data.channelId)) return;
+          if (!isSignalingRoom(data?.channelId)) return;
           io.to(data.channelId).emit("webrtc:screen-share-stopped", {
             channelId: data.channelId,
             userId: connectedUserId,
@@ -1359,8 +1315,9 @@ async function startServer() {
 
       // Withdraw consent mid-call ("Stop captioning my voice"). Takes effect
       // immediately: both caption paths below re-check consent per message.
-      socket.on("voice:consent-revoke", ({ sessionId }: { sessionId: string }) => {
-        if (!sessionId) return;
+      socket.on("voice:consent-revoke", (data?: { sessionId?: string } | null) => {
+        const sessionId = data?.sessionId;
+        if (typeof sessionId !== "string" || !sessionId) return;
         voiceConsent.get(sessionId)?.delete(connectedUserId);
       });
 
@@ -1522,8 +1479,14 @@ async function startServer() {
       // Each side reports readiness once ITS OWN getUserMedia() resolves —
       // see dmCallService.ts's mediaReady for why webrtc:user-joined waits
       // for both rather than firing immediately at accept time.
-      socket.on("call:media-ready", (data) => {
-        void mediaReadyDMCall(io, connectedUserId, data);
+      // Acked so the client can retry it (emitUntilAcked): a single lost
+      // emit left the call "connected" with a running timer and no media,
+      // since the server only connects the pair once BOTH have reported.
+      // mediaReady never throws and ignores repeats, so retries are safe.
+      socket.on("call:media-ready", (data, ack) => {
+        void mediaReadyDMCall(io, connectedUserId, data).then(() => {
+          if (typeof ack === "function") ack({ ok: true });
+        });
       });
       // Sent by every current client whenever its socket connects — the
       // resync that lets a reconnect (or an app opened from the incoming-call

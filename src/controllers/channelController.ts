@@ -15,6 +15,8 @@ import {
   isChatServiceEnabled,
 } from "../lib/chatServiceClient.ts";
 import { invalidateAfterServerUpdate } from "../lib/cacheInvalidation.ts";
+import { canReadServer } from "../lib/roomAccess.ts";
+import { clampInt, containsText } from "../lib/safeRegex.ts";
 import { fireWebhooksForEvent } from "../lib/webhookEvents.ts";
 
 export const createChannel = async (c: Context) => {
@@ -264,7 +266,13 @@ export const getChannels = async (c: Context) => {
   }
 
   try {
-    const channels = await Channel.find({ server: serverId });
+    const user = c.get("user");
+    // Same rule as reading the channels' messages (lib/roomAccess.ts).
+    if (!(await canReadServer(serverId, user?.id))) {
+      return c.json({ error: "Server not found" }, 404);
+    }
+    // senders/participants are user-id lists nobody needs from here.
+    const channels = await Channel.find({ server: serverId }).select("-senders -participants");
     return c.json({ channels });
   } catch (error) {
     console.error("Error fetching channels:", error);
@@ -367,21 +375,38 @@ export const deleteChannel = async (c: Context) => {
 };
 
 export const searchChannels = async (c: Context) => {
-  const query = c.req.query("q") || "";
-  const limit = Number.parseInt(c.req.query("limit") || "20", 10);
-  const skip = Number.parseInt(c.req.query("skip") || "0", 10);
-  if (!query) {
+  const user = c.get("user");
+  const nameMatch = containsText(c.req.query("q"));
+  const limit = clampInt(c.req.query("limit"), 20, 1, 50);
+  const skip = clampInt(c.req.query("skip"), 0, 0, 1000);
+  if (!nameMatch) {
     return c.json({ error: "Query required" }, 400);
   }
-  const filter = { name: { $regex: query, $options: "i" } };
-  // Independent reads, issued together.
-  const [total, channels] = await Promise.all([
-    Channel.countDocuments(filter),
-    Channel.find(filter)
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .lean(),
-  ]);
-  return c.json({ channels, total, limit, skip }, 200);
+  try {
+    // Only channels the caller could open: public servers, servers they own,
+    // and servers they're a (non-banned) member of.
+    const [publicIds, ownedIds, memberIds] = await Promise.all([
+      DiscordServer.distinct("_id", { visibility: "public" }),
+      DiscordServer.distinct("_id", { owner: user?.id }),
+      ServerMember.distinct("server", { user: user?.id, "banned.isBanned": { $ne: true } }),
+    ]);
+    const filter = {
+      name: nameMatch,
+      server: { $in: [...publicIds, ...ownedIds, ...memberIds] },
+    };
+    // Independent reads, issued together.
+    const [total, channels] = await Promise.all([
+      Channel.countDocuments(filter),
+      Channel.find(filter)
+        .select("name type category server createdAt")
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
+    return c.json({ channels, total, limit, skip }, 200);
+  } catch (error) {
+    console.error("Error searching channels:", error);
+    return c.json({ error: "Search failed" }, 500);
+  }
 };

@@ -2,7 +2,7 @@ import { z } from "zod";
 
 export const registerSchema = z.object({
   name: z.string().min(3, "Name must be at least 3 characters"),
-  email: z.string().email("Invalid email address"),
+  email: z.string().trim().email("Invalid email address"),
   password: z.string().min(6, "Password must be at least 6 characters"),
   profilePic: z.instanceof(File).optional(),
   // Multipart form field: the sign-up form's "I agree to the Terms and
@@ -14,7 +14,7 @@ export const registerSchema = z.object({
 });
 
 export const loginSchema = z.object({
-  email: z.string().email(),
+  email: z.string().trim().email(),
   password: z.string(),
   // Present only on the second call of a 2FA login (see authController.ts's
   // loginUser) — absent/empty on a normal login or the first attempt for a
@@ -60,11 +60,11 @@ export const linkProviderSchema = z.object({
 });
 
 export const forgotPasswordSchema = z.object({
-  email: z.string().email("Enter a valid email address"),
+  email: z.string().trim().email("Enter a valid email address"),
 });
 
 export const resetPasswordSchema = z.object({
-  email: z.string().email("Enter a valid email address"),
+  email: z.string().trim().email("Enter a valid email address"),
   code: z.string().regex(/^\s*\d{6}\s*$/, "Enter the 6-digit code from the email"),
   newPassword: z.string().min(6, "Password must be at least 6 characters"),
 });

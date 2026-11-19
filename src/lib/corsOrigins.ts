@@ -37,3 +37,11 @@ export function matchOrigin(
   if (!origin) return allowed[0];
   return allowed.includes(origin) ? origin : allowed[0];
 }
+
+/** The website's base URL for links the server builds (notification action
+ * URLs, invite links, payment callbacks). FRONTEND_URL may be a
+ * comma-separated CORS list; using it raw made every such link
+ * "https://a,https://b/…". The first entry is the canonical site. */
+export function getPublicWebUrl(): string {
+  return getAllowedOrigins()[0].replace(/\/+$/, "");
+}

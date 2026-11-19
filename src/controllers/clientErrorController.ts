@@ -3,6 +3,8 @@ import { verify } from "hono/jwt";
 import mongoose from "mongoose";
 import { ClientError } from "../models/ClientError.ts";
 
+const MAX_REPORTS_PER_HOUR = 300;
+
 const clip = (v: unknown, max: number): string | undefined =>
   typeof v === "string" && v.length > 0 ? v.slice(0, max) : undefined;
 
@@ -34,14 +36,25 @@ export const reportClientError = async (c: Context) => {
       }
     }
 
+    // The route is public, so its storage is bounded: identical messages are
+    // stored once per 10 minutes (a crash loop on many devices is one row,
+    // not thousands — the index on {message, createdAt} serves this), and at
+    // most MAX_REPORTS_PER_HOUR rows are written in total.
+    const since = new Date(Date.now() - 10 * 60 * 1000);
+    const [duplicate, recentCount] = await Promise.all([
+      ClientError.exists({ message, createdAt: { $gte: since } }),
+      ClientError.countDocuments({ createdAt: { $gte: new Date(Date.now() - 60 * 60 * 1000) } }),
+    ]);
+    if (duplicate || recentCount >= MAX_REPORTS_PER_HOUR) return c.body(null, 204);
+
     await ClientError.create({
       user: userId,
       platform: clip(body.platform, 20) ?? "unknown",
       appVersion: clip(body.appVersion, 40),
       osVersion: clip(body.osVersion, 40),
       message,
-      stack: clip(body.stack, 8000),
-      componentStack: clip(body.componentStack, 8000),
+      stack: clip(body.stack, 4000),
+      componentStack: clip(body.componentStack, 2000),
       route: clip(body.route, 300),
       fatal: body.fatal === true,
     });

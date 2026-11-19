@@ -1,3 +1,4 @@
+import { PushSubscription } from "../models/PushSubscription.ts";
 import type { Server, Socket } from "socket.io";
 import mongoose from "mongoose";
 import Conversation from "../models/Conversation.ts";
@@ -361,7 +362,19 @@ export async function inviteCall(
     });
     const callId = call._id.toString();
 
-    if (!hasConnectedSocket(io, calleeId)) {
+    // A callee with no connected socket used to be marked missed on the
+    // spot — but on Android a backgrounded app is frozen within seconds and
+    // its socket dropped, and a closed app has none, so nobody could be
+    // called unless they were staring at the app. If they have a device we
+    // can push to, keep the call ringing: the high-priority incoming-call
+    // push below reaches it, opening the app runs call:sync, which picks up
+    // this ring (syncCall), and the normal ring timeout still ends it.
+    // Cluster-wide check: with the Redis adapter the callee may be connected
+    // to another instance (hasConnectedSocket only sees this one).
+    const calleeOnline = await hasConnectedSocketAnywhere(io, calleeId);
+    const reachableByPush =
+      !calleeOnline && !!(await PushSubscription.exists({ user: calleeId }).catch(() => null));
+    if (!calleeOnline && !reachableByPush) {
       await DMCall.updateOne({ _id: call._id }, { status: "missed", endedAt: new Date() });
       socket.emit("call:missed", { callId, reason: "offline" });
       await createCallLogMessage(io, call, "missed");

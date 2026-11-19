@@ -1,3 +1,4 @@
+import { clampInt } from "../lib/safeRegex.ts";
 import { ACTIVE_ACCOUNT_FILTER, isInactiveAccount, inactiveAccountResponse } from "../lib/accountStatus.ts";
 // Lets the Settings UI decide whether to show the change-password form at
 // all — an OAuth-only account (provider !== "credentials") has no local
@@ -209,6 +210,7 @@ import { canViewRelationships } from "./followController.ts";
 import { redactParticipant } from "../lib/dmFormatting.ts";
 import { ChangePasswordSchema } from "../lib/validators.ts";
 import { syncUserToAssistantIndex } from "../lib/chatServiceClient.ts";
+import { evictFromServerRooms } from "../lib/roomAccess.ts";
 
 function computeCreatorLevel(followerCount: number): string {
   if (followerCount >= 10000) return "Top Creator";
@@ -768,6 +770,7 @@ export const leaveServer = async (c: Context) => {
       }),
     ]);
     io.to(serverId).emit("userLeft", { userId: id, serverId: serverId });
+    void evictFromServerRooms(io, serverId, id);
     return c.json(
       { message: "Left server successfully", user: updatedUser },
       200
@@ -782,7 +785,7 @@ export const userServers = async (c: Context) => {
   const { id } = c.get("user");
 
   const page = parseInt(c.req.query("page") || "1", 10);
-  const limit = parseInt(c.req.query("limit") || "50", 10);
+  const limit = clampInt(c.req.query("limit"), 50, 1, 100);
   const skip = (page - 1) * limit;
 
   try {

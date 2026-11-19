@@ -10,6 +10,13 @@ if (!process.env.REDIS_URL && process.env.NODE_ENV === "production") {
 const redisUrl = process.env.REDIS_URL || "redis://127.0.0.1:6379";
 
 const redis = new Redis(redisUrl, {
+  // Every command rejects after 2s instead of queueing through the offline
+  // retries: with Redis unreachable, each cached GET and each invalidating
+  // write used to stall ~40s before failing. Every caller (cache helpers,
+  // invalidation, the rate limiter) already treats a Redis error as a
+  // cache miss / no-op. Safe because this client runs no blocking commands
+  // (the Socket.IO adapter uses its own clients).
+  commandTimeout: 2_000,
   maxRetriesPerRequest: 3,
   enableReadyCheck: true,
   enableOfflineQueue: true,

@@ -377,7 +377,9 @@ describe("verifyTipPayment", () => {
     await flushBackgroundWork();
 
     expect(Tip.findOneAndUpdate).toHaveBeenCalledWith(
-      { razorpayOrderId: "order_1", status: "pending" },
+      // "failed" too: a failed first attempt on the same order must not
+      // block the later successful one from settling the tip.
+      { razorpayOrderId: "order_1", status: { $in: ["pending", "failed"] } },
       { $set: { status: "succeeded", razorpayPaymentId: "pay_1" } },
       { new: true },
     );
@@ -535,7 +537,9 @@ describe("handleRazorpayWebhook", () => {
     await handleRazorpayWebhook(c);
 
     expect(Tip.findOneAndUpdate).toHaveBeenCalledWith(
-      { razorpayOrderId: "order_1", status: "pending" },
+      // "failed" too: a failed first attempt on the same order must not
+      // block the later successful one from settling the tip.
+      { razorpayOrderId: "order_1", status: { $in: ["pending", "failed"] } },
       { $set: { status: "succeeded", razorpayPaymentId: "pay_1" } },
       { new: true },
     );

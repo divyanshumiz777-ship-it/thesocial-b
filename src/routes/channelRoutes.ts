@@ -12,9 +12,11 @@ import {
 
 export const channelRouter = new Hono();
 
-channelRouter.get("/search", searchChannels);
+// Both reads used to be unauthenticated and unfiltered — anyone could list
+// every channel of every server, private ones included.
+channelRouter.get("/search", authMiddleware, searchChannels);
 channelRouter.post("/create-channel/:serverId", authMiddleware, createChannel);
-channelRouter.get("/:serverId", getChannels);
+channelRouter.get("/:serverId", authMiddleware, getChannels);
 channelRouter.put("/:channelId", authMiddleware, updateChannel);
 channelRouter.patch(
   "/:channelId/transcription",

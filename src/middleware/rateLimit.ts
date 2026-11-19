@@ -55,6 +55,13 @@ function getLimit(path: string): { window: number; max: number } {
   // shared provider quota — far tighter than the general API budget.
   if (path.startsWith("/api/v1/assistant/") && !path.startsWith("/api/v1/assistant/capabilities"))
     return { window: 60_000, max: 20 };
+  // Catch-me-up is one LLM call per request too (its 60s response cache is
+  // bypassed by any extra query param) — same tight budget as the assistant.
+  if (path.startsWith("/api/v1/digest/")) return { window: 60_000, max: 20 };
+  // Crash reports are unauthenticated and each stores up to ~17KB: at the
+  // default 60/min one IP could fill the database. A real app reports a
+  // handful of crashes, not one a second.
+  if (path.startsWith("/api/v1/client-errors")) return { window: 60_000, max: 5 };
   // Razorpay's own signature verification (inside handleRazorpayWebhook) is
   // the real gate here — a per-IP cap tuned for a browser client would risk
   // dropping legitimate webhook deliveries during a burst of renewal events

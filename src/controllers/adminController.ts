@@ -1,3 +1,4 @@
+import { containsText } from "../lib/safeRegex.ts";
 import { Context } from "hono";
 import type { Server } from "socket.io";
 import mongoose from "mongoose";
@@ -7,6 +8,7 @@ import Message from "../models/Message.ts";
 import { Reel } from "../models/Reel.ts";
 import Group from "../models/Group.ts";
 import UserReport from "../models/UserReport.ts";
+import AiContentReport from "../models/AiContentReport.ts";
 import ServerMember from "../models/ServerMember.ts";
 import AuditLog from "../models/AuditLog.ts";
 import Appeal from "../models/Appeal.ts";
@@ -127,8 +129,8 @@ export const getAdminUsers = async (c: Context) => {
     const filter: Record<string, unknown> = q
       ? {
           $or: [
-            { name: { $regex: q, $options: "i" } },
-            { email: { $regex: q, $options: "i" } },
+            { name: containsText(q) },
+            { email: containsText(q) },
           ],
         }
       : {};
@@ -177,7 +179,7 @@ export const getAdminServers = async (c: Context) => {
     const q = (c.req.query("q") || "").trim();
 
     const filter: Record<string, unknown> = q
-      ? { name: { $regex: q, $options: "i" } }
+      ? { name: containsText(q) }
       : {};
 
     const [total, servers] = await Promise.all([
@@ -581,4 +583,38 @@ export const getSystemHealthDependencies = async (c: Context) => {
     console.error("Error fetching system health dependencies:", error);
     return c.json({ error: "Failed to fetch system health dependencies" }, 500);
   }
+};
+
+/** Reports of AI output (assistant answers / digests) — the review queue for
+ * the in-app "Report response" action required by Google Play's AI-generated
+ * content policy. ?status=pending|reviewed|dismissed, newest first. */
+export const getAdminAiReports = async (c: Context) => {
+  try {
+    const status = c.req.query("status") || "pending";
+    if (!["pending", "reviewed", "dismissed"].includes(status)) {
+      return c.json({ error: "Invalid status" }, 400);
+    }
+    const limit = Math.min(Math.max(parseInt(c.req.query("limit") || "20", 10) || 20, 1), 100);
+    const reports = await AiContentReport.find({ status })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .populate("reporter", "name username")
+      .lean();
+    return c.json({ reports });
+  } catch (error) {
+    console.error("getAdminAiReports error:", error);
+    return c.json({ error: "Internal server error" }, 500);
+  }
+};
+
+export const resolveAiReport = async (c: Context) => {
+  const { reportId } = c.req.param();
+  const body = (await c.req.json().catch(() => ({}))) as { status?: string };
+  if (!mongoose.Types.ObjectId.isValid(reportId)) return c.json({ error: "Invalid report id" }, 400);
+  if (body.status !== "reviewed" && body.status !== "dismissed") {
+    return c.json({ error: "status must be reviewed or dismissed" }, 400);
+  }
+  const updated = await AiContentReport.findByIdAndUpdate(reportId, { status: body.status }, { new: true }).lean();
+  if (!updated) return c.json({ error: "Report not found" }, 404);
+  return c.json({ report: updated });
 };

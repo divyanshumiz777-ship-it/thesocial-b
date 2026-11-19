@@ -28,18 +28,89 @@ export async function canReadChannel(channelId: unknown, userId: string): Promis
   try {
     const channel = await Channel.findById(channelId).select("server").lean();
     if (!channel?.server) return false;
-    const [server, membership] = await Promise.all([
-      DiscordServer.findById(channel.server).select("owner visibility").lean(),
-      ServerMember.exists({ server: channel.server, user: userId }).catch(() => null),
-    ]);
-    if (!server) return false;
-    return (
-      server.visibility === "public" ||
-      server.owner?.toString() === userId ||
-      !!membership
-    );
+    return await canReadServer(String(channel.server), userId);
   } catch {
     return false;
+  }
+}
+
+/**
+ * Same rule at the server level: public, or owner, or a member who isn't
+ * banned. A ban keeps the ServerMember row (with banned.isBanned), so a
+ * plain "has a row" check let banned users keep reading — and receiving live
+ * — every channel of a private server.
+ */
+export async function canReadServer(serverId: unknown, userId: string): Promise<boolean> {
+  if (!isId(serverId) || !userId) return false;
+  try {
+    const [server, membership] = await Promise.all([
+      DiscordServer.findById(serverId).select("owner visibility").lean(),
+      ServerMember.exists({ server: serverId, user: userId, "banned.isBanned": { $ne: true } }).catch(
+        () => null,
+      ),
+    ]);
+    if (!server) return false;
+    return server.visibility === "public" || server.owner?.toString() === userId || !!membership;
+  } catch {
+    return false;
+  }
+}
+
+/** Owner or an admin — the rule channel create/update/delete already use. */
+export async function canManageServer(serverId: unknown, userId: string): Promise<boolean> {
+  if (!isId(serverId) || !userId) return false;
+  try {
+    const [server, admin] = await Promise.all([
+      DiscordServer.findById(serverId).select("owner").lean(),
+      ServerMember.exists({ server: serverId, user: userId, roles: "admin" }).catch(() => null),
+    ]);
+    if (!server) return false;
+    return server.owner?.toString() === userId || !!admin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pulls a user's live sockets out of a server's rooms after they're kicked,
+ * removed, banned or leave. Socket rooms are only re-checked on join, so a
+ * removed member otherwise kept receiving every new message (and could keep
+ * relaying voice signaling) until their socket happened to reconnect. Voice
+ * peers are told the user left so they drop the peer connection too.
+ * Best-effort: a failure here never fails the moderation action itself.
+ */
+export async function evictFromServerRooms(
+  io: { in(room: string): { socketsLeave(rooms: string | string[]): void }; to(room: string): { emit(ev: string, payload: unknown): boolean } } | undefined,
+  serverId: string,
+  userId: string,
+): Promise<void> {
+  if (!io || !isId(serverId) || !userId) return;
+  try {
+    const channels = await Channel.find({ server: serverId }).select("_id type").lean();
+    const channelIds = channels.map((ch) => String(ch._id));
+    io.in(String(userId)).socketsLeave([String(serverId), ...channelIds]);
+    for (const ch of channels) {
+      const type = (ch as { type?: string }).type;
+      if (type === "Voice" || type === "Video") {
+        io.to(String(ch._id)).emit("webrtc:user-left", { userId: String(userId) });
+      }
+    }
+  } catch (err) {
+    console.error("evictFromServerRooms failed:", err);
+  }
+}
+
+/** Same for a group DM: removed/left members stop receiving its messages. */
+export function evictFromGroupRoom(
+  io: { in(room: string): { socketsLeave(rooms: string | string[]): void } } | undefined,
+  groupId: string,
+  userId: string,
+): void {
+  if (!io || !isId(groupId) || !userId) return;
+  try {
+    io.in(String(userId)).socketsLeave(String(groupId));
+  } catch (err) {
+    console.error("evictFromGroupRoom failed:", err);
   }
 }
 

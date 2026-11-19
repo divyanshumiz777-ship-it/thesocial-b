@@ -1,3 +1,4 @@
+import { getPublicWebUrl } from "./corsOrigins.ts";
 import Razorpay from "razorpay";
 import {
   validatePaymentVerification,
@@ -58,7 +59,7 @@ export function paiseToFeePaise(amountPaise: number): number {
 }
 
 export function getFrontendUrl(): string {
-  return process.env.FRONTEND_URL || "http://localhost:3000";
+  return getPublicWebUrl();
 }
 
 // Re-exported so callers never hand-construct the HMAC themselves — the

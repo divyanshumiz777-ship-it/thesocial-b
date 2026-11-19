@@ -65,8 +65,19 @@ export const registerUser = async (
       id: String(newUser._id),
       email: newUser.email,
     });
-    return c.json({ user: newUser.toObject(), token }, 201);
+    // toObject() carried the password hash back to the client.
+    return c.json({ user: toPublicAuthUser(newUser), token }, 201);
   } catch (error) {
+    // Two requests for the same new email racing past the findOne above.
+    if ((error as { code?: number })?.code === 11000) {
+      return c.json({ message: "User with this email already exists" }, 409);
+    }
+    if (error instanceof Error && error.name === "ValidationError") {
+      const first = Object.values(
+        (error as unknown as { errors: Record<string, { message: string }> }).errors,
+      )[0];
+      return c.json({ message: first?.message ?? "Invalid sign-up details" }, 400);
+    }
     console.error("Registration Error:", error);
     return c.json(
       { message: "Internal server error during registration" },
@@ -235,7 +246,7 @@ export const providerLogin = async (
         return c.json(
           {
             message:
-              "This email is already registered with a password. Please sign in to link your account.",
+              "This email is already registered with a password. Sign in with your email and password instead.",
             code: "ACCOUNT_EXISTS_WITH_PASSWORD",
           },
           409,
@@ -450,5 +461,26 @@ export const loginUser = async (
   } catch (error) {
     console.error("Login Error:", error);
     return c.json({ message: "Internal server error during login" }, 500);
+  }
+};
+
+/**
+ * POST /api/v1/auth/refresh — trades a still-valid session for a fresh 30-day
+ * one. Sessions had no renewal at all: every user was hard-signed-out 30 days
+ * after signing in, however often they used the app (and 2FA users had to dig
+ * out their codes again). The app calls this at launch once its token is a
+ * few days old. Re-reads the account so the new token carries the current
+ * email, and authMiddleware has already refused inactive accounts.
+ */
+export const refreshSession = async (c: Context) => {
+  const session = c.get("user") as { id?: string } | undefined;
+  if (!session?.id) return c.json({ message: "Unauthorized" }, 401);
+  try {
+    const user = await User.findById(session.id).select("email").lean<{ email?: string } | null>();
+    if (!user?.email) return c.json({ message: "Unauthorized" }, 401);
+    return c.json({ token: signAppJwt({ id: session.id, email: user.email }) }, 200);
+  } catch (error) {
+    console.error("refreshSession error:", error);
+    return c.json({ message: "Couldn't refresh the session" }, 500);
   }
 };

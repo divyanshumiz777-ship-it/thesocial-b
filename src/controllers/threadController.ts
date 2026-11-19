@@ -1,3 +1,4 @@
+import { clampInt } from "../lib/safeRegex.ts";
 import { Context } from "hono";
 import mongoose, { Types } from "mongoose";
 import Thread from "../models/Thread.ts";
@@ -76,7 +77,7 @@ export const getThreads = async (c: Context) => {
   const { serverId } = await c.req.json();
   const user = c.get("user").id;
   const page = parseInt(c.req.query("page") || "1");
-  const limit = parseInt(c.req.query("limit") || "25");
+  const limit = clampInt(c.req.query("limit"), 25, 1, 100);
   const skip = (page - 1) * limit;
   if (
     !mongoose.Types.ObjectId.isValid(channelId) ||
@@ -271,7 +272,7 @@ export const getMessages = async (c: Context) => {
   const { serverId, channelId } = await c.req.json();
   const user = c.get("user").id;
   const page = parseInt(c.req.query("page") || "1");
-  const limit = parseInt(c.req.query("limit") || "25");
+  const limit = clampInt(c.req.query("limit"), 25, 1, 100);
   const skip = (page - 1) * limit;
   if (
     !mongoose.Types.ObjectId.isValid(threadId) ||

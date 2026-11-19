@@ -6,6 +6,9 @@ import Conversation from "../models/Conversation.ts";
 import Group from "../models/Group.ts";
 import DiscordServer from "../models/DiscordServer.ts";
 import ServerMember from "../models/ServerMember.ts";
+import Channel from "../models/Channel.ts";
+import User from "../models/User.ts";
+import { isMemberDmBlocked } from "../lib/serverPrivacy.ts";
 import { invalidateAfterMessage, invalidateAfterDM } from "../lib/cacheInvalidation.ts";
 import CacheInvalidator from "../lib/cacheInvalidation.ts";
 import { fireWebhooksForEvent } from "../lib/webhookEvents.ts";
@@ -160,8 +163,28 @@ export const forwardMessage = async (c: Context) => {
       (targets as ForwardTarget[]).map(async (target) => {
         try {
           if (target.type === "channel") {
-            const isMember = await ServerMember.exists({ server: target.serverId, user: requester.id });
-            if (!isMember) return { target, ok: false, error: "Not a member of that server" };
+            // Same gates as createMessage: the channel must belong to the
+            // stated server (otherwise a member of server A could inject
+            // into any channel of server B by pairing ids), and banned or
+            // muted members can't post — their ServerMember row still exists.
+            const [targetChannel, membership, ownsServer] = await Promise.all([
+              mongoose.Types.ObjectId.isValid(target.channelId)
+                ? Channel.findById(target.channelId).select("server").lean()
+                : null,
+              ServerMember.findOne({ server: target.serverId, user: requester.id }, "banned muted").lean(),
+              DiscordServer.exists({ _id: target.serverId, owner: requester.id }),
+            ]);
+            if (!targetChannel || String(targetChannel.server) !== String(target.serverId)) {
+              return { target, ok: false, error: "Channel not found" };
+            }
+            if (!membership && !ownsServer) return { target, ok: false, error: "Not a member of that server" };
+            if (membership?.banned?.isBanned) return { target, ok: false, error: "You are banned from that server" };
+            if (
+              membership?.muted?.isMuted &&
+              (!membership.muted.expiresAt || membership.muted.expiresAt > new Date())
+            ) {
+              return { target, ok: false, error: "You are muted in that server" };
+            }
 
             const newMessage = await Message.create({
               channel: target.channelId,
@@ -205,6 +228,28 @@ export const forwardMessage = async (c: Context) => {
             const conv = await Conversation.findById(target.conversationId);
             if (!conv || !conv.participants.some((p: any) => p.toString() === requester.id)) {
               return { target, ok: false, error: "Not a participant of that conversation" };
+            }
+            // Same gates as createDm — forwarding used to skip them all, so a
+            // blocked user could keep landing messages in your DMs by
+            // forwarding into the (kept) conversation.
+            const otherId = conv.participants.map((p: any) => p.toString()).find((p: string) => p !== requester.id);
+            if (otherId) {
+              const [me, other, dmBlocked] = await Promise.all([
+                User.findById(requester.id).select("blockedUsers friends").lean(),
+                User.findById(otherId).select("blockedUsers accountStatus").lean(),
+                isMemberDmBlocked(requester.id, otherId),
+              ]);
+              if (!other || other.accountStatus === "deleted") {
+                return { target, ok: false, error: "This account no longer exists" };
+              }
+              const blocked =
+                (other.blockedUsers ?? []).some((u: any) => u.toString() === requester.id) ||
+                (me?.blockedUsers ?? []).some((u: any) => u.toString() === otherId);
+              if (blocked) return { target, ok: false, error: "You can't send messages to this user" };
+              if (!(me?.friends ?? []).some((f: any) => f.toString() === otherId)) {
+                return { target, ok: false, error: "You can only message friends" };
+              }
+              if (dmBlocked) return { target, ok: false, error: "Direct messages are disabled in a community you share" };
             }
 
             const newMessage = await Message.create({

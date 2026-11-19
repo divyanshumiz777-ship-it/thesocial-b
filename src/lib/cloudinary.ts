@@ -76,7 +76,7 @@ export function deriveVideoThumbnailUrl(videoUrl: string): string | undefined {
  */
 export function isOwnCloudinaryUrl(
   value: unknown,
-  resourceTypes: Array<"image" | "video"> = ["video"],
+  resourceTypes: Array<"image" | "video" | "raw"> = ["video"],
 ): boolean {
   if (typeof value !== "string" || value.length > 2048) return false;
   let url: URL;
@@ -93,6 +93,30 @@ export function isOwnCloudinaryUrl(
   return (
     (resourceTypes as string[]).includes(resourceType ?? "") && deliveryType === "upload"
   );
+}
+
+/**
+ * Message attachments arrive as client-supplied {url, type} objects (files
+ * are pre-uploaded, then referenced). They were stored as-is, so a sender
+ * could post a "document" card titled Invoice.pdf whose url is a phishing
+ * page or another app's custom scheme — mobile opens document cards with
+ * Linking.openURL. Files (documents, audio, video) must now be our own
+ * Cloudinary uploads; images/GIFs/stickers (which also come from GIF
+ * providers) must at least be https.
+ */
+export function isAcceptableClientAttachment(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const a = value as { url?: unknown; type?: unknown };
+  if (typeof a.url !== "string") return false;
+  const type = typeof a.type === "string" ? a.type : "";
+  if (type === "image" || type === "gif" || type === "sticker") {
+    try {
+      return new URL(a.url).protocol === "https:" && a.url.length <= 2048;
+    } catch {
+      return false;
+    }
+  }
+  return isOwnCloudinaryUrl(a.url, ["image", "video", "raw"]);
 }
 
 export { uploadOnCloudinary };

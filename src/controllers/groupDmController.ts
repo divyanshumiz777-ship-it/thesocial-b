@@ -1,4 +1,6 @@
 ﻿import { Context, Hono } from "hono";
+import { getPublicWebUrl } from "../lib/corsOrigins.ts";
+import { clampInt } from "../lib/safeRegex.ts";
 import { getIoInstance } from "../config/socket.ts";
 import Group from "../models/Group.ts";
 import Conversation from "../models/Conversation.ts";
@@ -6,13 +8,15 @@ import Message from "../models/Message.ts";
 import User from "../models/User.ts";
 import { verify } from "hono/jwt";
 import mongoose from "mongoose";
-import { uploadOnCloudinary } from "../lib/cloudinary.ts";
+import { uploadOnCloudinary, isAcceptableClientAttachment } from "../lib/cloudinary.ts";
 import { getCloudinaryResourceType } from "../lib/fileUpload.ts";
 import CacheInvalidator from "../lib/cacheInvalidation.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
 import { createNotification, sendNotificationViaSocket } from "./notificationController.ts";
 import { getActiveGroupCall } from "../lib/groupCallService.ts";
 import { deferFailure } from "../lib/deferFailure.ts";
+import { evictFromGroupRoom } from "../lib/roomAccess.ts";
+import { isSessionAccountActive } from "../lib/accountStatus.ts";
 
 const groupDmController = new Hono();
 
@@ -117,6 +121,11 @@ async function verifyJWT(token: string): Promise<any> {
     const decoded = await verify(token, secret, "HS256");
     // Single-purpose tokens (2FA challenge, native handoff) are not sessions.
     if ((decoded as { purpose?: unknown })?.purpose !== undefined) return null;
+    // Same account-status gate as authMiddleware: these routes verify tokens
+    // themselves, so a deactivated/deleted account's other devices kept
+    // reading and sending group messages for the token's whole lifetime.
+    const id = getUserIdFromJWT(decoded);
+    if (!id || !(await isSessionAccountActive(String(id)))) return null;
     return decoded;
   } catch (error) {
     console.error("JWT verification error:", error);
@@ -182,10 +191,22 @@ export const createGroup = async (c: Context) => {
     }
 
     const userId = decoded.id || decoded.userId;
-    const allMembers = [...new Set([userId, ...memberIds])];
+    // Ids are validated (an invalid one threw inside the ObjectId cast — a
+    // 500) and the size cap that addMembers enforces applies here too; the
+    // member list was unbounded at creation.
+    if (!memberIds.every((id: unknown) => typeof id === "string" && mongoose.Types.ObjectId.isValid(id))) {
+      return c.json({ error: "Invalid member id" }, 400);
+    }
+    if (typeof name !== "string" || !name.trim() || name.trim().length > 100) {
+      return c.json({ error: "Group name must be 1-100 characters" }, 400);
+    }
+    const allMembers = [...new Set([String(userId), ...memberIds])];
 
     if (allMembers.length < 2) {
       return c.json({ error: "Need at least 2 members" }, 400);
+    }
+    if (allMembers.length > MAX_GROUP_PARTICIPANTS) {
+      return c.json({ error: `Groups can have at most ${MAX_GROUP_PARTICIPANTS} members` }, 400);
     }
 
     let iconUrl: string | undefined = undefined;
@@ -439,6 +460,10 @@ export const removeMember = async (c: Context) => {
 
     // Remaining members' lists update; the removed member (no longer in the
     // group room) is told via their personal room so their own UI reacts.
+    // ...which was only true after a reconnect: socket rooms aren't
+    // re-checked, so the removed member kept receiving the group's messages
+    // live. Pull their sockets out now.
+    evictFromGroupRoom(getIoInstance(), groupId, String(memberId));
     notifyUsers(
       [...group.participants, memberId],
       "group-dm:member-removed",
@@ -624,6 +649,7 @@ export const leaveGroup = async (c: Context) => {
 
     // Remaining members' lists update; the leaver's own sidebar drops the
     // group via their personal room (they've left the group room).
+    evictFromGroupRoom(getIoInstance(), groupId, String(userId));
     notifyUsers([...group.participants, userId], "group-dm:member-left", {
       groupId,
       userId,
@@ -986,7 +1012,7 @@ export const sendMessage = async (c: Context) => {
         });
       }
       if (Array.isArray(body?.attachments)) {
-        for (const a of body.attachments) if (a && a.url) attachmentsV2.push(a);
+        for (const a of body.attachments) if (isAcceptableClientAttachment(a)) attachmentsV2.push(a);
       }
     };
 
@@ -1208,7 +1234,7 @@ export const sendMessage = async (c: Context) => {
               title: `${senderName} in ${group.name}`,
               message: snippet,
               metadata: { groupId, messageId: message._id.toString() },
-              actionUrl: `${process.env.FRONTEND_URL || "http://localhost:3000"}/community/me?group=${groupId}`,
+              actionUrl: `${getPublicWebUrl()}/community/me?group=${groupId}`,
             });
             if (notification)
               sendNotificationViaSocket(io, recipient._id.toString(), notification);
@@ -1296,13 +1322,17 @@ const editGroupMessage = async (c: Context) => {
         path: "replyTo",
         populate: { path: "sender", select: "name profilePic" },
       },
+      // Same shape as getGroupMessages — an edit replaces the client's copy,
+      // so bare-id receipts here wiped the ones it had.
+      { path: "readBy.user", select: "name profilePic" },
     ]);
 
+    const updated = withPopulatedReaders(message.toObject());
     const io = getIoInstance();
-    io.to(groupId).emit("messageUpdated", message.toObject());
+    io.to(groupId).emit("messageUpdated", updated);
 
     await CacheInvalidator.invalidateGroup(groupId);
-    return c.json({ success: true, message: message.toObject() }, 200);
+    return c.json({ success: true, message: updated }, 200);
   } catch (error) {
     console.error("Error editing message:", error);
     return c.json({ error: "Failed to edit message" }, 500);
@@ -1591,6 +1621,17 @@ export const markGroupDelivered = async (c: Context) => {
   }
 };
 
+// After populating `readBy.user`: drops receipts whose reader came back null
+// (a deleted account, or a legacy entry saved with no user at all) — both
+// clients read `r.user._id` straight off every receipt.
+function withPopulatedReaders<T extends { readBy?: Array<{ user?: unknown } | null | undefined> }>(
+  message: T
+): T {
+  if (!message.readBy?.length) return message;
+  const readBy = message.readBy.filter((r) => r?.user != null);
+  return readBy.length === message.readBy.length ? message : { ...message, readBy };
+}
+
 export const getGroupMessages = async (c: Context) => {
   try {
     const token = c.req.header("Authorization")?.replace("Bearer ", "");
@@ -1600,7 +1641,8 @@ export const getGroupMessages = async (c: Context) => {
     if (!decoded) return c.json({ error: "Invalid token" }, 401);
 
     const { groupId } = c.req.param();
-    const limit = Math.min(100, Math.max(1, parseInt(c.req.query("limit") || "30")));
+    // clampInt: a non-numeric ?limit= used to become NaN and a 500.
+    const limit = clampInt(c.req.query("limit"), 30, 1, 100);
     // Cursor for "load older": a message _id; we return the page of messages
     // strictly older than it. Absent → the newest page. This is what powers
     // WhatsApp-style scroll-up loading (open on the newest, page backwards),
@@ -1643,6 +1685,13 @@ export const getGroupMessages = async (c: Context) => {
           path: "replyTo",
           populate: { path: "sender", select: "name profilePic" },
         })
+        // Receipts are read by id on both clients (`r.user._id`): web's
+        // useReadReceipts, mobile's unread divider and mark-read effect. Left
+        // as bare ids, every message looked unread on each open — the divider
+        // sat above messages already read, everything was re-marked read, and
+        // "seen" ticks/reader avatars vanished on reload. Mongoose runs the
+        // populate paths concurrently, so this adds no round trip.
+        .populate("readBy.user", "name profilePic")
         .lean(),
     ]);
     if (!group) return c.json({ error: "Group not found" }, 404);
@@ -1656,7 +1705,8 @@ export const getGroupMessages = async (c: Context) => {
 
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const messages = pageRows.reverse(); // oldest → newest for display
+    // oldest → newest for display
+    const messages = pageRows.reverse().map(withPopulatedReaders);
     const nextCursor = messages.length > 0 ? String(messages[0]._id) : null;
 
     return c.json({ messages, hasMore, nextCursor });

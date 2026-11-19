@@ -492,6 +492,11 @@ export const getPublicReelPreview = async (c: Context) => {
     if (!reel) {
       return c.json({ error: "Reel not found" }, 404);
     }
+    // Unauthenticated, so only reels whose creator's profile is public: this
+    // used to play a private / friends-only creator's reel for anyone with
+    // its id (and so bypassed blocks too).
+    const [visible] = await filterReelsVisibleTo(null, [reel]);
+    if (!visible) return c.json({ error: "Reel not found" }, 404);
     return c.json({ reel }, 200);
   } catch (error) {
     console.error("Error fetching public reel preview:", error);
@@ -758,14 +763,17 @@ export const getComments = async (c: Context) => {
     // total, the viewer's friends and the reel itself are independent.
     // Round trip 2: the authors' profiles (populate) and which of those
     // authors the viewer follows — both need only the page's author ids.
-    const [rows, total, viewer, reel] = await Promise.all([
+    const [rows, total, viewer, reel, blockedViewer] = await Promise.all([
       ReelComment.find(pageFilter)
         .sort({ _id: -1 })
         .skip(skip)
         .limit(limit + 1),
       ReelComment.countDocuments(filter),
-      User.findById(userId).select("friends"),
+      User.findById(userId).select("friends blockedUsers"),
       Reel.findOne({ _id: reelObj, isDeleted: false }).select("creator_id").lean(),
+      // Accounts that blocked the viewer — hidden from them, like the viewer's
+      // own blocks (the convention used across member lists and search).
+      User.distinct("_id", { blockedUsers: userId }),
     ]);
     if (!reel) return c.json({ error: "Reel not found" }, 404);
 
@@ -799,7 +807,16 @@ export const getComments = async (c: Context) => {
       new Set(followingRows.map((id) => id.toString())),
     );
     const isReelOwner = reel.creator_id.toString() === userId;
-    const commentsWithMeta = redacted.map((c: any) => {
+    // Blocking used to stop at DMs and profiles: a blocked harasser's
+    // comments still showed under every reel, including your own. Filtered
+    // after paging so the cursor (taken from the unfiltered page) stays exact.
+    const hiddenAuthors = new Set<string>([
+      ...(viewer?.blockedUsers ?? []).map((u: any) => u.toString()),
+      ...blockedViewer.map((u: any) => u.toString()),
+    ]);
+    const commentsWithMeta = redacted
+      .filter((c: any) => !hiddenAuthors.has(String(c.user_id?._id ?? c.user_id ?? "")))
+      .map((c: any) => {
       const isOwn = c.user_id?._id?.toString() === userId;
       return {
         ...publicComment(c),
@@ -807,7 +824,7 @@ export const getComments = async (c: Context) => {
         isOwn,
         canDelete: isOwn || isReelOwner,
       };
-    });
+      });
 
     return c.json(
       {
@@ -852,6 +869,17 @@ export const addComment = async (c: Context) => {
     // comment was stored and the dead reel's counter bumped.
     const reel = await Reel.findOne({ _id: reelId, isDeleted: false }).select("creator_id").lean();
     if (!reel) return c.json({ error: "This reel is no longer available" }, 404);
+    // A creator who blocked you (or whom you blocked) can't be commented on —
+    // otherwise a blocked harasser kept posting under their reels.
+    if (reel.creator_id.toString() !== userId) {
+      const blocked = await User.exists({
+        $or: [
+          { _id: reel.creator_id, blockedUsers: userId },
+          { _id: userId, blockedUsers: reel.creator_id },
+        ],
+      });
+      if (blocked) return c.json({ error: "You can't comment on this reel" }, 403);
+    }
     const userObj = Types.ObjectId.createFromHexString(userId);
     const reelObj = Types.ObjectId.createFromHexString(reelId);
 

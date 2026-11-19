@@ -20,6 +20,8 @@ import User from "../models/User.ts";
 import Conversation from "../models/Conversation.ts";
 import Group from "../models/Group.ts";
 import ServerMember from "../models/ServerMember.ts";
+import DiscordServer from "../models/DiscordServer.ts";
+import { canReadChannel } from "../lib/roomAccess.ts";
 import { Server } from "socket.io";
 import { syncUserToAssistantIndex } from "../lib/chatServiceClient.ts";
 
@@ -63,6 +65,11 @@ async function canAccessMessageRoom(
       { server: message.server, user: userId },
       "banned muted",
     ).lean();
+    // No row is not "allowed": kicked/never-joined users could pin, unpin
+    // and stamp read receipts on a server's messages. Owner or member only.
+    if (!membership) {
+      return !!(await DiscordServer.exists({ _id: message.server, owner: userId }));
+    }
     if (membership?.banned?.isBanned) return false;
     if (
       membership?.muted?.isMuted &&
@@ -156,6 +163,11 @@ export const getPinnedMessages = async (c: Context) => {
     // (only auth + block-list filtering); see canAccessMessageRoom's comment
     // above for why conversation/group are gated but channel isn't.
     if (channelId && mongoose.Types.ObjectId.isValid(channelId)) {
+      // Same access as reading the channel's history — this used to list a
+      // private channel's pinned messages to anyone with its id.
+      if (!(await canReadChannel(channelId, user.id))) {
+        return c.json({ error: "Channel not found" }, 404);
+      }
       query.channel = channelId;
     } else if (
       conversationId &&
@@ -232,7 +244,7 @@ export const markMessageAsRead = async (c: Context) => {
     }
 
     const alreadyRead = message.readBy?.some(
-      (r) => r.user.toString() === userId,
+      (r) => r?.user?.toString() === userId,
     );
 
     if (!alreadyRead) {
@@ -330,7 +342,7 @@ export const markMessagesAsRead = async (c: Context) => {
     };
 
     const toMark = messages.filter(
-      (message) => !message.readBy?.some((r) => r.user.toString() === userId),
+      (message) => !message.readBy?.some((r) => r?.user?.toString() === userId),
     );
     // One write for the whole batch instead of a save() per message in
     // series. The readBy.user guard also keeps a concurrent duplicate request

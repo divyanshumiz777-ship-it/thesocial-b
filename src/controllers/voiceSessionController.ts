@@ -15,7 +15,12 @@ async function isServerMember(serverId: string, userId: string | undefined) {
   const server = await DiscordServer.findById(serverId).lean();
   if (!server) return false;
   if (server.owner.toString() === userId) return true;
-  return !!(await ServerMember.exists({ server: serverId, user: userId }));
+  // Banned members keep their ServerMember row — exclude them explicitly.
+  return !!(await ServerMember.exists({
+    server: serverId,
+    user: userId,
+    "banned.isBanned": { $ne: true },
+  }));
 }
 
 // Analytics aggregates data across every session in the server (not just

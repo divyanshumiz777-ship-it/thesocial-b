@@ -1,3 +1,4 @@
+import { containsText, escapeRegex } from "./safeRegex.ts";
 import { Reel } from "../models/Reel.ts";
 import { UserReelInteraction } from "../models/UserReelInteraction.ts";
 import { Types } from "mongoose";
@@ -167,8 +168,10 @@ export const searchReels = async (
     const searchConditions: any = {
       isDeleted: false,
       $or: [
-        { caption: { $regex: query, $options: "i" } },
-        { tags: { $in: [new RegExp(query, "i")] } },
+        // Escaped: raw search text was compiled as a regex (a 500 on "(",
+        // a CPU sink on a pathological pattern).
+        { caption: containsText(query) ?? { $exists: false } },
+        { tags: { $in: [new RegExp(escapeRegex(String(query).trim().slice(0, 64)), "i")] } },
       ],
     };
 

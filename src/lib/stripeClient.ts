@@ -1,3 +1,4 @@
+import { getPublicWebUrl } from "./corsOrigins.ts";
 import Stripe from "stripe";
 
 // Lazy singleton, same pattern as chat-service's groq_client.py — nothing
@@ -38,5 +39,5 @@ export function centsToFeeCents(amountCents: number): number {
 }
 
 export function getFrontendUrl(): string {
-  return process.env.FRONTEND_URL || "http://localhost:3000";
+  return getPublicWebUrl();
 }

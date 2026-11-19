@@ -5,12 +5,32 @@ import Message from "../models/Message.ts";
 import DiscordServer from "../models/DiscordServer.ts";
 import mongoose from "mongoose";
 import { invalidateAfterServerUpdate } from "../lib/cacheInvalidation.ts";
+import { canManageServer, canReadServer } from "../lib/roomAccess.ts";
+
+// Every write here used to check nothing but sign-in: any account could
+// create, rename or DELETE categories in any server — and deleting one
+// deletes all its channels and their entire message history. Writes now need
+// the same owner/admin rule as channel create/update/delete; reads need the
+// same access as reading the server's channels.
+function categoryName(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const name = raw.trim();
+  return name.length > 0 && name.length <= 100 ? name : null;
+}
 
 export const createCategory = async (c: Context) => {
   const { serverId } = c.req.param();
-  const body = await c.req.json();
-  const { name } = body;
+  const user = c.get("user");
+  if (!mongoose.Types.ObjectId.isValid(serverId)) {
+    return c.json({ error: "Invalid server ID format" }, 400);
+  }
+  const body = await c.req.json().catch(() => ({}));
+  const name = categoryName(body?.name);
+  if (!name) return c.json({ error: "Category name must be 1-100 characters" }, 400);
   try {
+    if (!(await canManageServer(serverId, user?.id))) {
+      return c.json({ error: "Permission denied" }, 403);
+    }
     const category = new Category({
       name,
       server: serverId,
@@ -36,14 +56,21 @@ export const createCategory = async (c: Context) => {
 };
 export const updateCategory = async (c: Context) => {
   const { categoryId } = c.req.param();
-  const body = await c.req.json();
-  const { name } = body;
+  const user = c.get("user");
+  const body = await c.req.json().catch(() => ({}));
+  const name = categoryName(body?.name);
 
   if (!mongoose.Types.ObjectId.isValid(categoryId)) {
     return c.json({ error: "Invalid category ID format" }, 400);
   }
+  if (!name) return c.json({ error: "Category name must be 1-100 characters" }, 400);
 
   try {
+    const existing = await Category.findById(categoryId).select("server").lean();
+    if (!existing) return c.json({ error: "Category not found" }, 404);
+    if (!(await canManageServer(String(existing.server), user?.id))) {
+      return c.json({ error: "Permission denied" }, 403);
+    }
     const updatedCategory = await Category.findByIdAndUpdate(
       categoryId,
       { name },
@@ -67,12 +94,16 @@ export const updateCategory = async (c: Context) => {
 };
 export const getCategories = async (c: Context) => {
   const { serverId } = c.req.param();
+  const user = c.get("user");
 
   if (!mongoose.Types.ObjectId.isValid(serverId)) {
     return c.json({ error: "Invalid server ID format" }, 400);
   }
 
   try {
+    if (!(await canReadServer(serverId, user?.id))) {
+      return c.json({ error: "Server not found" }, 404);
+    }
     const categories = await Category.find({ server: serverId }).populate(
       "channels"
     );
@@ -84,9 +115,16 @@ export const getCategories = async (c: Context) => {
 };
 export const deleteCategory = async (c: Context) => {
   const { categoryId } = c.req.param();
+  const user = c.get("user");
 
   if (!mongoose.Types.ObjectId.isValid(categoryId)) {
     return c.json({ error: "Invalid category ID format" }, 400);
+  }
+
+  const target = await Category.findById(categoryId).select("server").lean().catch(() => null);
+  if (!target) return c.json({ error: "Category not found" }, 404);
+  if (!(await canManageServer(String(target.server), user?.id))) {
+    return c.json({ error: "Permission denied" }, 403);
   }
 
   const session = await mongoose.startSession();
@@ -113,7 +151,10 @@ export const deleteCategory = async (c: Context) => {
       ).session(session);
 
       await Category.findByIdAndDelete(categoryId).session(session);
-    });
+    // Reads inside a transaction must target the primary; the connection's
+    // default is primaryPreferred (config/db.ts), which MongoDB rejects here —
+    // every category delete failed with a 500 because of it.
+    }, { readPreference: "primary" });
 
     // Outside the transaction (already committed) — cache invalidation
     // isn't itself transactional/revertible, and doesn't need to be, since

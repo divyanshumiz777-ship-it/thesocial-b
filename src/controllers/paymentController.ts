@@ -21,6 +21,9 @@ import { getIoInstance } from "../config/socket.ts";
 import { invalidateAfterUserUpdate } from "../lib/cacheInvalidation.ts";
 
 const MIN_TIP_PAISE = 100; // ₹1.00 — Razorpay's practical minimum for a card/UPI payment
+// ₹25,000 — the same ceiling the apps show; enforced here too so it isn't only
+// a client-side typo guard.
+const MAX_TIP_PAISE = 2_500_000;
 
 // Tips carry NO platform fee: the creator is owed 100% of every tip, and a
 // tip unlocks nothing (no badge, role, emoji or content). Both conditions
@@ -29,6 +32,19 @@ const MIN_TIP_PAISE = 100; // ₹1.00 — Razorpay's practical minimum for a car
 // (Payments policy FAQ). Server-tier subscriptions (web only) still use
 // getPlatformFeePercent().
 const TIP_PLATFORM_FEE_PAISE = 0;
+
+const RAZORPAY_TIMEOUT_MS = 15_000;
+const RAZORPAY_TIMEOUT_MESSAGE = "Razorpay request timed out";
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(RAZORPAY_TIMEOUT_MESSAGE)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 // ── Feature status ──────────────────────────────────────────────────────────
 
@@ -113,24 +129,51 @@ export const createTipOrder = async (c: Context) => {
     if (!amountPaise || !Number.isInteger(amountPaise) || amountPaise < MIN_TIP_PAISE) {
       return c.json({ error: `Minimum tip is ₹${(MIN_TIP_PAISE / 100).toFixed(2)}` }, 400);
     }
+    if (amountPaise > MAX_TIP_PAISE) {
+      return c.json({ error: `Maximum tip is ₹${(MAX_TIP_PAISE / 100).toFixed(0)}` }, 400);
+    }
 
-    const recipientUser = await User.findById(recipientUserId).select("name tipsEnabled");
-    if (!recipientUser?.tipsEnabled) {
+    const [recipientUser, sender] = await Promise.all([
+      User.findById(recipientUserId).select("name tipsEnabled accountStatus blockedUsers"),
+      User.findById(user.id).select("blockedUsers").lean(),
+    ]);
+    // A deactivated or deleted account can't be paid (and keeps its old
+    // tipsEnabled flag), and a block in either direction stops tips too —
+    // a tip carries a message and a notification, so it was a way around
+    // a block.
+    if (
+      !recipientUser?.tipsEnabled ||
+      (recipientUser.accountStatus && recipientUser.accountStatus !== "active")
+    ) {
       return c.json({ error: "This creator isn't accepting tips right now" }, 400);
+    }
+    const blocked =
+      (recipientUser.blockedUsers ?? []).some((u) => u.toString() === user.id) ||
+      (sender?.blockedUsers ?? []).some((u) => u.toString() === recipientUserId);
+    if (blocked) {
+      return c.json({ error: "You can't send a tip to this account" }, 403);
     }
 
     const razorpay = getRazorpayClient();
     const platformFeePaise = TIP_PLATFORM_FEE_PAISE;
 
-    const order = await razorpay.orders.create({
+    // Bounded: the Razorpay SDK sets no timeout of its own, so a slow or
+    // unreachable API left this request (and the tip form) hanging until the
+    // app gave up with a bare "Aborted".
+    const order = await withTimeout(razorpay.orders.create({
       amount: amountPaise,
       currency: "INR",
+      // Captured automatically. If the account's capture setting were manual,
+      // payments would only be AUTHORIZED: verify would mark the tip sent,
+      // payment.captured would never fire, and Razorpay refunds uncaptured
+      // payments after a few days — a "sent" tip that never reached anyone.
+      payment_capture: true,
       // Razorpay caps `receipt` at 40 chars — the full sender ObjectId (24
       // chars) plus a "tip_"/"_" prefix and a 13-digit timestamp came to 42
       // and was silently rejected by the Orders API on every call.
       receipt: `tip_${user.id.slice(-8)}_${Date.now()}`,
       notes: { senderId: user.id, recipientId: recipientUserId },
-    });
+    }), RAZORPAY_TIMEOUT_MS);
 
     await Tip.create({
       sender: user.id,
@@ -154,6 +197,9 @@ export const createTipOrder = async (c: Context) => {
     );
   } catch (error) {
     console.error("Error creating tip order:", error);
+    if (error instanceof Error && error.message === RAZORPAY_TIMEOUT_MESSAGE) {
+      return c.json({ error: "The payment service didn't respond. Please try again." }, 504);
+    }
     return c.json({ error: "Failed to start tip payment" }, 500);
   }
 };
@@ -201,9 +247,16 @@ export const verifyTipPayment = async (c: Context) => {
 // arrives first wins the update (status: "pending" filter makes this
 // atomic/idempotent); the loser gets tip: null back and skips the
 // notification, so a tip is never announced twice.
+// "failed" is matched too: one Checkout session can make several payment
+// attempts on the same order (a UPI attempt fails, the card retry succeeds),
+// and the first attempt's payment.failed webhook used to mark the tip failed
+// for good — the successful payment then matched nothing, so the creator was
+// never credited or notified although the money was taken (while the
+// sender's app still showed "Tip sent!", since verify answered
+// "alreadyProcessed").
 async function markTipSucceeded(razorpayOrderId: string, razorpayPaymentId: string) {
   const tip = await Tip.findOneAndUpdate(
-    { razorpayOrderId, status: "pending" },
+    { razorpayOrderId, status: { $in: ["pending", "failed"] } },
     { $set: { status: "succeeded", razorpayPaymentId } },
     { new: true },
   );

@@ -14,6 +14,8 @@ import {
   getSystemHealthSnapshot,
   getSystemHealthSeries,
   getSystemHealthDependencies,
+  getAdminAiReports,
+  resolveAiReport,
 } from "../controllers/adminController.ts";
 
 const adminRouter = new Hono();
@@ -28,6 +30,8 @@ adminRouter.get("/servers", getAdminServers);
 adminRouter.get("/reports", getAdminReports);
 adminRouter.get("/reports/:userId/servers", getServersForReportedUser);
 adminRouter.patch("/reports/:reportId/resolve", resolveReport);
+adminRouter.get("/ai-reports", getAdminAiReports);
+adminRouter.patch("/ai-reports/:reportId", resolveAiReport);
 adminRouter.get("/appeals", getAdminAppeals);
 adminRouter.patch("/appeals/:appealId/resolve", resolveAppeal);
 adminRouter.get("/system-health", getSystemHealthSnapshot);

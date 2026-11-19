@@ -1,5 +1,6 @@
 import { Context, Hono } from "hono";
 import { cors } from "hono/cors";
+import { bodyLimit } from "hono/body-limit";
 import { getAllowedOrigins, matchOrigin } from "./lib/corsOrigins.ts";
 import cacheMiddleware from "./middleware/cacheMiddleware.ts";
 import { isCacheSkippedPath } from "./lib/cachePolicy.ts";
@@ -62,6 +63,26 @@ app.use(
   }),
 );
 
+// ── Request body size limits ──────────────────────────────────────────────────
+//
+// There was no limit at all: handlers buffer multipart bodies whole
+// (formData()/arrayBuffer()), so a few concurrent oversized uploads — even to
+// the unauthenticated /auth/register — could run the 512MB instance out of
+// memory, and any JSON route parsed bodies of any size. Uploads are capped
+// just above the largest allowed file (100MB video, lib/fileUpload.ts); every
+// other request at 2MB. Rejected from Content-Length before anything is read.
+const UPLOAD_BODY_LIMIT = 105 * 1024 * 1024;
+const DEFAULT_BODY_LIMIT = 2 * 1024 * 1024;
+const tooLarge = (c: Context) => c.json({ error: "Request is too large" }, 413);
+const uploadBodyLimit = bodyLimit({ maxSize: UPLOAD_BODY_LIMIT, onError: tooLarge });
+const defaultBodyLimit = bodyLimit({ maxSize: DEFAULT_BODY_LIMIT, onError: tooLarge });
+app.use("*", async (c: Context, next) => {
+  const contentType = c.req.header("content-type") ?? "";
+  return contentType.toLowerCase().startsWith("multipart/form-data")
+    ? uploadBodyLimit(c, next)
+    : defaultBodyLimit(c, next);
+});
+
 const isTest = process.env.NODE_ENV === "test";
 
 if (!isTest) {
@@ -121,13 +142,16 @@ app.get("/", (c) => c.text("TheSocial API"));
 app.get("/healthz", async (c) => {
   const [mongo, redisHealth] = await Promise.all([checkMongoHealth(), checkRedisHealth()]);
   const healthy = mongo.healthy && redisHealth.healthy;
+  if (!healthy) console.warn("[healthz] degraded:", { mongo, redis: redisHealth });
   return c.json(
     {
       status: healthy ? "ok" : "degraded",
       uptime: process.uptime(),
       timestamp: Date.now(),
-      mongo,
-      redis: redisHealth,
+      // Public endpoint: health + latency only. The raw driver error strings
+      // (hosts, IPs, cluster names) are logged, not returned.
+      mongo: { healthy: mongo.healthy, latencyMs: mongo.latencyMs },
+      redis: { healthy: redisHealth.healthy, latencyMs: redisHealth.latencyMs },
     },
     healthy ? 200 : 503,
   );

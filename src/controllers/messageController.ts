@@ -1,3 +1,4 @@
+import { getPublicWebUrl } from "../lib/corsOrigins.ts";
 import { Context } from "hono";
 import { Server } from "socket.io";
 import Message from "../models/Message.ts";
@@ -5,6 +6,7 @@ import mongoose from "mongoose";
 import Channel from "../models/Channel.ts";
 import ChannelReadStatus from "../models/ChannelReadStatus.ts";
 import ServerMember from "../models/ServerMember.ts";
+import DiscordServer from "../models/DiscordServer.ts";
 import { canReadChannel } from "../lib/roomAccess.ts";
 import { uploadOnCloudinary } from "../lib/cloudinary.ts";
 import { Buffer } from "node:buffer";
@@ -22,6 +24,7 @@ import { invalidateAfterMessage } from "../lib/cacheInvalidation.ts";
 import { fireWebhooksForEvent } from "../lib/webhookEvents.ts";
 import {
   getFileType as getSharedFileType,
+  validateFile,
   getCloudinaryResourceType,
 } from "../lib/fileUpload.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
@@ -197,6 +200,12 @@ export const createMessage = async (c: Context) => {
 
     if (existingForRetry) return c.json(existingForRetry, 200);
 
+    // No ServerMember row used to mean "allowed": a kicked member (kick and
+    // leave delete the row) — or anyone at all, given the ids — could keep
+    // posting. Posting now needs a membership row, or ownership.
+    if (!membership && !(await DiscordServer.exists({ _id: serverId, owner: senderId }))) {
+      return c.json({ error: "Join this server to post here" }, 403);
+    }
     if (membership?.banned?.isBanned) {
       return c.json({ error: "You are banned from this server" }, 403);
     }
@@ -236,6 +245,15 @@ export const createMessage = async (c: Context) => {
         type: "sticker",
         mimeType: "image/png",
       });
+    }
+
+    // Same type/size rules as DM/group attachments (attachmentController):
+    // channel sends used to push any file type of any size to Cloudinary.
+    for (const attachmentFile of attachmentFiles) {
+      const validation = validateFile(attachmentFile);
+      if (!validation.valid) {
+        return c.json({ error: validation.error ?? "Unsupported file" }, 400);
+      }
     }
 
     // Uploaded concurrently rather than one after another; results are still
@@ -392,7 +410,7 @@ export const createMessage = async (c: Context) => {
               if (!allowByLevel || muted) return;
 
               const actionUrl = `${
-                process.env.FRONTEND_URL || "http://localhost:3000"
+                getPublicWebUrl()
               }/community/${serverId}/${channelId}?messageId=${String(
                 (populatedMessage as any)?._id
               )}`;
@@ -768,6 +786,10 @@ export const toggleReaction = async (c: Context) => {
             { server: channel.server, user: user.id },
             "banned muted"
           ).lean();
+    // Same membership rule as posting (see createMessage).
+    if (!membership && !(await DiscordServer.exists({ _id: channel.server, owner: user.id }))) {
+      return c.json({ error: "Join this server to react here" }, 403);
+    }
     if (membership?.banned?.isBanned) {
       return c.json({ error: "You are banned from this server" }, 403);
     }

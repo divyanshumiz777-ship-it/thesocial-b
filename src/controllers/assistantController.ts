@@ -16,6 +16,7 @@ import {
   forwardGetCapabilities,
 } from "../lib/chatServiceClient.ts";
 import logger from "../lib/logger.ts";
+import AiContentReport, { AI_REPORT_REASONS, AI_REPORT_SURFACES } from "../models/AiContentReport.ts";
 
 interface JwtUser {
   id: string;
@@ -207,3 +208,38 @@ export async function handleGetConversation(c: Context) {
   // Stub until the chat service implements conversation storage.
   return c.json(result ?? { id: conversationId, messages: [] }, 200);
 }
+
+// ── Reporting AI output ──────────────────────────────────────────────────────
+// Google Play's AI-generated content policy: users must be able to report or
+// flag offensive AI output without leaving the app. Stored for review in
+// AiContentReport (admins list them via GET /api/v1/admin/ai-reports).
+export const handleReportAiContent = async (c: Context) => {
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const surface = typeof body.surface === "string" ? body.surface : "";
+  const reason = typeof body.reason === "string" ? body.reason : "";
+  const content = typeof body.content === "string" ? body.content.trim() : "";
+  if (!(AI_REPORT_SURFACES as readonly string[]).includes(surface)) {
+    return c.json({ error: "Unknown surface" }, 400);
+  }
+  if (!(AI_REPORT_REASONS as readonly string[]).includes(reason)) {
+    return c.json({ error: `A valid reason is required (${AI_REPORT_REASONS.join(", ")})` }, 400);
+  }
+  if (!content) return c.json({ error: "Nothing to report" }, 400);
+  const clip = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
+  try {
+    await AiContentReport.create({
+      reporter: user.id,
+      surface,
+      reason,
+      details: clip(body.details, 1000),
+      content: content.slice(0, 8000),
+      prompt: clip(body.prompt, 2000),
+      conversationId: clip(body.conversationId, 100),
+    });
+    return c.json({ message: "Thanks — we'll review this response." }, 201);
+  } catch (err) {
+    console.error("handleReportAiContent error:", err);
+    return c.json({ error: "Couldn't send the report" }, 500);
+  }
+};

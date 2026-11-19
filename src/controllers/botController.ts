@@ -1,4 +1,5 @@
 import { Context } from "hono";
+import { postToWebhook, webhookUrlError, MAX_WEBHOOKS_PER_SERVER } from "../lib/webhookDelivery.ts";
 import { Server } from "socket.io";
 import Bot from "../models/Bot.ts";
 import Webhook from "../models/Webhook.ts";
@@ -24,37 +25,8 @@ async function isServerMember(serverId: string, userId: string): Promise<boolean
   return !!(await ServerMember.exists({ server: serverId, user: userId }));
 }
 
-/**
- * POSTs the payload AS-IS (not wrapped in an {event, payload} envelope) —
- * most real destinations (Discord/Slack incoming webhooks, Zapier catch
- * hooks) expect their own specific top-level shape (Discord: `content` or
- * `embeds`) and have no idea what to do with a foreign wrapper object.
- * Also treats a non-2xx response as a real failure: `fetch()` only rejects
- * on a network-level error, so a destination that rejects the payload with
- * 400/404/etc used to be silently recorded as "success".
- */
-async function postToWebhook(
-  url: string,
-  payload: unknown
-): Promise<{ status: "success" | "error"; error: string }> {
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload ?? {}),
-    });
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      return {
-        status: "error",
-        error: `Destination responded ${res.status} ${res.statusText}${body ? `: ${body.slice(0, 300)}` : ""}`,
-      };
-    }
-    return { status: "success", error: "" };
-  } catch (err: any) {
-    return { status: "error", error: err?.message || "Failed to reach destination" };
-  }
-}
+// Delivery (payload posted as-is, non-2xx = failure, SSRF guards) lives in
+// lib/webhookDelivery.ts, shared with lib/webhookEvents.ts.
 
 export const replayWebhookEvent = async (c: Context) => {
   const { logId } = c.req.param();
@@ -168,6 +140,11 @@ export const createWebhook = async (c: Context) => {
   if (!(await requireServerAdmin(serverId, owner))) {
     return c.json({ error: "Permission denied" }, 403);
   }
+  const urlError = webhookUrlError(url);
+  if (urlError) return c.json({ error: urlError }, 400);
+  if ((await Webhook.countDocuments({ server: serverId })) >= MAX_WEBHOOKS_PER_SERVER) {
+    return c.json({ error: `A server can have at most ${MAX_WEBHOOKS_PER_SERVER} webhooks` }, 400);
+  }
   const webhook = await Webhook.create({ url, events, owner, server: serverId });
 
   const io = c.get("io") as Server | undefined;
@@ -179,7 +156,9 @@ export const createWebhook = async (c: Context) => {
 export const listWebhooks = async (c: Context) => {
   const { serverId } = c.req.param();
   const userId = c.get("user")?.id;
-  if (!(await isServerMember(serverId, userId))) {
+  // Admins only: webhook URLs embed their destination's secret (Discord and
+  // Slack webhook URLs ARE the credential), and any member could read them.
+  if (!(await requireServerAdmin(serverId, userId))) {
     return c.json({ error: "Permission denied" }, 403);
   }
   const webhooks = await Webhook.find({ server: serverId });

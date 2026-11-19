@@ -1,3 +1,4 @@
+import { clampInt } from "../lib/safeRegex.ts";
 import { Context } from "hono";
 import mongoose from "mongoose";
 import Notification from "../models/Notification.ts";
@@ -118,7 +119,7 @@ export const getNotifications = async (
 ) => {
   const user = c.get("user");
   const page = parseInt(c.req.query("page") || "1", 10);
-  const limit = parseInt(c.req.query("limit") || "20", 10);
+  const limit = clampInt(c.req.query("limit"), 20, 1, 100);
   const unreadOnly = c.req.query("unreadOnly") === "true";
 
   try {

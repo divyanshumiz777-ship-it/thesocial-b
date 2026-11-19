@@ -1,3 +1,4 @@
+import { containsText } from "../lib/safeRegex.ts";
 import { Context } from "hono";
 import mongoose from "mongoose";
 import User from "../models/User.ts";
@@ -413,7 +414,7 @@ async function listFollowEdge(
 
   if (q) {
     const matchingUserIds = await User.find(
-      { $or: [{ name: { $regex: q, $options: "i" } }, { username: { $regex: q, $options: "i" } }] },
+      { $or: [{ name: containsText(q) ?? { $exists: false } }, { username: containsText(q) ?? { $exists: false } }] },
       "_id"
     ).limit(500);
     query[otherField] = { $in: matchingUserIds.map((u) => u._id) };

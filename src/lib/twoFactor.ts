@@ -62,7 +62,10 @@ export async function verifyAndConsumeBackupCode(
   hashedCodes: string[],
   submittedCode: string,
 ): Promise<string[] | null> {
-  const normalized = submittedCode.trim().toUpperCase();
+  // Codes are stored as "ABCDE-FGHJK"; accept them typed without the hyphen
+  // or with stray spaces too.
+  const compact = submittedCode.toUpperCase().replace(/[\s-]/g, "");
+  const normalized = compact.length === 10 ? `${compact.slice(0, 5)}-${compact.slice(5)}` : compact;
   for (let i = 0; i < hashedCodes.length; i++) {
     if (await argon2.verify(hashedCodes[i], normalized)) {
       return [...hashedCodes.slice(0, i), ...hashedCodes.slice(i + 1)];

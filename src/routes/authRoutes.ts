@@ -7,6 +7,7 @@ import {
   loginUser,
   linkProvider,
   completeTwoFactorLogin,
+  refreshSession,
 } from "../controllers/authController.ts";
 import { requestPasswordReset, resetPassword } from "../controllers/passwordResetController.ts";
 import {
@@ -91,6 +92,8 @@ authRouter.post(
   linkProvider,
 );
 
+// Renews a valid session (see authController's refreshSession).
+authRouter.post("/refresh", authMiddleware, refreshSession);
 authRouter.get("/2fa/status", authMiddleware, getTwoFactorStatus);
 authRouter.post("/2fa/setup", authMiddleware, setupTwoFactor);
 authRouter.post(

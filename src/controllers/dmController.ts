@@ -1,3 +1,4 @@
+import { getPublicWebUrl } from "../lib/corsOrigins.ts";
 import { Context } from "hono";
 import mongoose from "mongoose";
 import Conversation, { pairKey } from "../models/Conversation.ts";
@@ -12,6 +13,7 @@ import {
 import { formatSingleConversationForUser } from "../lib/dmFormatting.ts";
 import { isMemberDmBlocked } from "../lib/serverPrivacy.ts";
 import { deferFailure } from "../lib/deferFailure.ts";
+import { isAcceptableClientAttachment } from "../lib/cloudinary.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
 import { isValidChatTheme } from "../constants/chatThemes.ts";
 import { createNotification, sendNotificationViaSocket } from "./notificationController.ts";
@@ -228,7 +230,7 @@ export const createDm = async (c: Context) => {
     }
     if (Array.isArray(attachments)) {
       for (const a of attachments) {
-        if (a && a.url) attachmentsV2.push(a);
+        if (isAcceptableClientAttachment(a)) attachmentsV2.push(a);
       }
     }
 
@@ -358,7 +360,7 @@ export const createDm = async (c: Context) => {
         title: senderName,
         message: snippet,
         metadata: { conversationId: conversation._id.toString(), messageId: newMessage._id.toString() },
-        actionUrl: `${process.env.FRONTEND_URL || "http://localhost:3000"}/community/me?conversation=${conversation._id.toString()}`,
+        actionUrl: `${getPublicWebUrl()}/community/me?conversation=${conversation._id.toString()}`,
       }).then((notification) => {
         if (notification && io) sendNotificationViaSocket(io, receiverId, notification);
       });
@@ -1654,6 +1656,11 @@ export const getConvStatus = async (c: Context) => {
       "participants"
     );
     if (!conversation) return c.json({ error: "Not found" }, 404);
+    // Participants only — anyone with the id could read the other side's
+    // read/delivered times.
+    if (!conversation.participants?.some((p) => p?.toString() === userId.toString())) {
+      return c.json({ error: "Not found" }, 404);
+    }
 
     const otherParticipant = conversation.participants?.find(
       (p) => p?.toString() !== userId.toString()

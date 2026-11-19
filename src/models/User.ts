@@ -114,10 +114,13 @@ const UserSchema = new Schema<IUser>({
     required: [true, "Email is required"],
     unique: true,
     lowercase: true,
-    match: [
-      /^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/,
-      "Please provide a valid email address",
-    ],
+    trim: true,
+    // Deliberately loose — the request validators already run a full email
+    // check. The old pattern rejected plus-addressing (name+tag@gmail.com),
+    // apostrophes and any TLD longer than 3 letters (.info, .design, most
+    // Google Workspace domains), so those sign-ups passed validation and
+    // then failed at save() with a 500.
+    match: [/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "Please provide a valid email address"],
     index: true,
   },
   username: {

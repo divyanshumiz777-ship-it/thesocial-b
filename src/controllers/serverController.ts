@@ -1,3 +1,5 @@
+import { getPublicWebUrl } from "../lib/corsOrigins.ts";
+import { containsText, clampInt } from "../lib/safeRegex.ts";
 import { Context } from "hono";
 import DiscordServer from "../models/DiscordServer.ts";
 import Category from "../models/Category.ts";
@@ -18,6 +20,7 @@ import {
 } from "../lib/chatServiceClient.ts";
 import { fireWebhooksForEvent } from "../lib/webhookEvents.ts";
 import { Server } from "socket.io";
+import { evictFromServerRooms } from "../lib/roomAccess.ts";
 import { uploadOnCloudinary } from "../lib/cloudinary.ts";
 import { nanoid } from "nanoid";
 import Invite from "../models/Invite.ts";
@@ -35,7 +38,7 @@ import ServerMember from "../models/ServerMember.ts";
 export const searchServers = async (c: Context) => {
   const viewerId = c.get("user")?.id as string | undefined;
   const query = c.req.query("q") || "";
-  const limit = Number.parseInt(c.req.query("limit") || "20", 10);
+  const limit = clampInt(c.req.query("limit"), 20, 1, 50);
   const skip = Number.parseInt(c.req.query("skip") || "0", 10);
   // "active" (onlineCount desc) powers the /discover directory's Trending
   // tab; "new" (updatedAt desc, the pre-existing behavior) is the default
@@ -51,7 +54,8 @@ export const searchServers = async (c: Context) => {
     // An empty query matches every public/searchable server — this is what
     // lets /discover browse the full directory, not just query-driven search.
     const filter = {
-      ...(query ? { name: { $regex: query, $options: "i" } } : {}),
+      // Escaped: typing "(" or "?" used to fail the search outright.
+      ...(query && containsText(query) ? { name: containsText(query) } : {}),
       visibility: "public",
       "privacy.showInSearch": { $ne: false },
     };
@@ -139,6 +143,19 @@ export const kickUser = async (c: Context) => {
     server.owner.toString() === modUser.id ||
     !!(await ServerMember.exists({ server: serverId, user: modUser.id, roles: "mod" }));
   if (!isMod) return c.json({ error: "Permission denied" }, 403);
+  // remove/ban already refuse these targets; kick didn't, so a mod could
+  // kick the owner (or an admin) out of their own server.
+  if (server.owner.toString() === userId) {
+    return c.json({ error: "The server owner can't be kicked" }, 403);
+  }
+  if (server.owner.toString() !== modUser.id) {
+    const targetIsStaff = await ServerMember.exists({
+      server: serverId,
+      user: userId,
+      roles: { $in: ["admin", "mod"] },
+    });
+    if (targetIsStaff) return c.json({ error: "Only the owner can kick admins and mods" }, 403);
+  }
   await DiscordServer.findByIdAndUpdate(serverId, { $pull: { members: { user: userId } } });
   await ServerMember.deleteOne({ server: serverId, user: userId });
   await invalidateAfterServerUpdate(serverId);
@@ -153,6 +170,7 @@ export const kickUser = async (c: Context) => {
   if (io) {
     io.to(serverId).emit("moderation:kick", { userId, by: modUser.id });
   }
+  void evictFromServerRooms(io, serverId, userId);
   return c.json({ message: "User kicked", userId }, 200);
 };
 interface UserPayload {
@@ -175,7 +193,7 @@ export const createServer = async (
   }
 
   const session = await mongoose.startSession();
-  session.startTransaction();
+  session.startTransaction({ readPreference: "primary" }); // see categoryController.deleteCategory
   let committed = false;
 
   try {
@@ -434,6 +452,40 @@ export const getServerById = async (c: Context) => {
       return c.json({ message: "Server not found" }, 404);
     }
 
+    // Who's asking. This returned the full roster (with ban/mute reasons),
+    // every channel and the pending join requests of ANY server — private
+    // and invite-only ones included — to any signed-in account that had the
+    // id. Non-members of a non-public server now get only the card needed
+    // to request to join; ban/mute details and join requests are for staff.
+    const ownerId = String((serverDoc.owner as { _id?: unknown } | null)?._id ?? serverDoc.owner ?? "");
+    const viewerMembership = serverMembersRaw.find(
+      (m: any) => String(m.user?._id ?? m.user) === viewer?.id,
+    ) as { roles?: string[]; banned?: { isBanned?: boolean } } | undefined;
+    const isOwner = ownerId === viewer?.id;
+    const isActiveMember = !!viewerMembership && !viewerMembership.banned?.isBanned;
+    const isStaff =
+      isOwner || !!viewerMembership?.roles?.some((r) => r === "admin" || r === "mod");
+
+    if (serverDoc.visibility !== "public" && !isOwner && !isActiveMember) {
+      return c.json(
+        {
+          server: {
+            _id: serverDoc._id,
+            name: serverDoc.name,
+            description: serverDoc.description,
+            imageUrl: serverDoc.imageUrl,
+            visibility: serverDoc.visibility,
+            owner: serverDoc.owner,
+            memberCount: serverMembersRaw.filter((m: any) => !m.banned?.isBanned).length,
+            categories: [],
+            members: [],
+            restricted: true,
+          },
+        },
+        200,
+      );
+    }
+
     const server = {
       ...serverDoc,
       // A missing/null `categories` passes through untouched, as populate did.
@@ -450,9 +502,17 @@ export const getServerById = async (c: Context) => {
       ...(viewerBlocked?.blockedUsers ?? []).map((u) => u.toString()),
       ...blockedByOthers.map((u) => u._id.toString()),
     ]);
-    const serverMembers = serverMembersRaw.filter(
-      (m: any) => !hiddenUserIds.has(m.user?._id?.toString())
-    );
+    const serverMembers = serverMembersRaw
+      .filter((m: any) => !hiddenUserIds.has(m.user?._id?.toString()))
+      .map((m: any) =>
+        isStaff
+          ? m
+          : {
+              ...m,
+              banned: m.banned ? { isBanned: m.banned.isBanned } : m.banned,
+              muted: m.muted ? { isMuted: m.muted.isMuted, expiresAt: m.muted.expiresAt } : m.muted,
+            },
+      );
 
     const cats = (server.categories as unknown) as Array<{ _id: unknown; name?: string; channels: unknown[] }>;
     logger.debug(
@@ -472,7 +532,16 @@ export const getServerById = async (c: Context) => {
       "getServerById: populated server — sending to frontend"
     );
 
-    return c.json({ server: { ...server, members: serverMembers } }, 200);
+    const { joinRequests, ...visibleServer } = server as typeof server & { joinRequests?: unknown };
+    return c.json(
+      {
+        server: {
+          ...(isStaff ? server : visibleServer),
+          members: serverMembers,
+        },
+      },
+      200,
+    );
   } catch (error) {
     logger.error({ serverId, error: String(error) }, "getServerById: internal error");
     return c.json({ error: "Internal server error" }, 500);
@@ -622,7 +691,7 @@ export const deleteServer = async (
 
   const session = await mongoose.startSession();
   try {
-    session.startTransaction();
+    session.startTransaction({ readPreference: "primary" }); // see categoryController.deleteCategory
 
     // Sequential, not Promise.all — a single MongoDB session/transaction can
     // only have ONE in-flight operation at a time. Firing several
@@ -714,7 +783,7 @@ export const createInvite = async (
       .lean();
 
     const inviteLink = `${
-      process.env.FRONTEND_URL || "http://localhost:3000"
+      getPublicWebUrl()
     }/invite/${code}`;
 
     const io = c.get("io" as any) as Server | undefined;
@@ -933,8 +1002,8 @@ export const acceptInvite = async (
 
 export const getAllServers = async (c: Context) => {
   try {
-    const page = parseInt(c.req.query("page") || "1", 10);
-    const limit = parseInt(c.req.query("limit") || "10", 10);
+    const page = clampInt(c.req.query("page"), 1, 1, 10_000);
+    const limit = clampInt(c.req.query("limit"), 10, 1, 50);
     const skip = (page - 1) * limit;
 
     // Same visibility/privacy rule as searchServers — a directory listing
@@ -944,6 +1013,9 @@ export const getAllServers = async (c: Context) => {
     const [totalServers, servers] = await Promise.all([
       DiscordServer.countDocuments(filter),
       DiscordServer.find(filter)
+        // Directory cards only: this returned every member's ban/mute
+        // reasons and each server's pending join requests to anyone.
+        .select("-joinRequests -members.banned -members.muted")
         .populate("owner", "name profilePic")
         .sort({ createdAt: -1 })
         .skip(skip)
@@ -1234,6 +1306,7 @@ export const removeMember = async (c: Context) => {
     }
 
     await ServerMember.deleteOne({ server: serverId, user: memberToRemoveId });
+    void evictFromServerRooms(c.get("io") as Server | undefined, serverId, memberToRemoveId);
 
     await User.findByIdAndUpdate(memberToRemoveId, {
       $pull: { servers: serverId },
@@ -1329,6 +1402,7 @@ export const banMember = async (c: Context) => {
       User.updateOne({ _id: userToBanId }, { $pull: { servers: serverId } }),
     ]);
     io.to(serverId.toString()).emit("memberBanned", { userToBanId, serverId });
+    void evictFromServerRooms(io, serverId.toString(), String(userToBanId));
     void fireWebhooksForEvent(serverId.toString(), "member_banned", { userId: userToBanId, reason }, io);
     await invalidateAfterServerUpdate(serverId);
 
