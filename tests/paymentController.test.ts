@@ -48,6 +48,12 @@ vi.mock("../src/lib/razorpayClient.ts", () => ({
   getRazorpayClient: vi.fn(),
   getRazorpayKeyId: vi.fn(() => "rzp_test_key"),
   getWebhookSecret: vi.fn(() => "whsec_test"),
+  getRazorpayKeySecret: vi.fn(() => "rzp_secret_test"),
+  describeRazorpayError: vi.fn((err: any) =>
+    err && typeof err.statusCode === "number"
+      ? { status: err.statusCode, description: err.error?.description ?? "Unknown Razorpay error" }
+      : null,
+  ),
   getPlatformFeePercent: vi.fn(() => 10),
   paiseToFeePaise: vi.fn((amt: number) => Math.round(amt * 0.1)),
   getFrontendUrl: vi.fn(() => "http://localhost:3000"),
@@ -326,6 +332,18 @@ describe("createTipOrder", () => {
     const { c, calls } = mockContext({ body: { recipientUserId: OTHER, amountPaise: 500 } });
     await createTipOrder(c);
     expect(calls[0].status).toBe(400);
+  });
+
+  it("reports a Razorpay credential rejection instead of a bare 500", async () => {
+    ordersCreate.mockRejectedValueOnce({
+      statusCode: 401,
+      error: { code: "BAD_REQUEST_ERROR", description: "Authentication failed" },
+    });
+    const { c, calls } = mockContext({ body: { recipientUserId: OTHER, amountPaise: 500 } });
+    await createTipOrder(c);
+    expect(calls[0].status).toBe(502);
+    expect(calls[0].body).toMatchObject({ providerError: "Authentication failed" });
+    expect(Tip.create).not.toHaveBeenCalled();
   });
 
   it("creates a Razorpay order in INR and a pending Tip record", async () => {

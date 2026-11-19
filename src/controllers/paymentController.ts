@@ -11,6 +11,8 @@ import {
   getPlatformFeePercent,
   getRazorpayClient,
   getRazorpayKeyId,
+  getRazorpayKeySecret,
+  describeRazorpayError,
   getWebhookSecret,
   isRazorpayEnabled,
   validatePaymentVerification,
@@ -196,6 +198,23 @@ export const createTipOrder = async (c: Context) => {
       200,
     );
   } catch (error) {
+    // Razorpay's own answer used to vanish into "Failed to start tip
+    // payment". Logged plainly and returned as `providerError`, so a
+    // rejected key (401 "Authentication failed") is obvious from either end.
+    const razorpayError = describeRazorpayError(error);
+    if (razorpayError) {
+      console.error(`Razorpay rejected the tip order (HTTP ${razorpayError.status}): ${razorpayError.description}`);
+      return c.json(
+        {
+          error:
+            razorpayError.status === 401
+              ? "Tips aren't available right now — the payment setup needs attention."
+              : "The payment service couldn't start this tip. Please try again.",
+          providerError: razorpayError.description,
+        },
+        502,
+      );
+    }
     console.error("Error creating tip order:", error);
     if (error instanceof Error && error.message === RAZORPAY_TIMEOUT_MESSAGE) {
       return c.json({ error: "The payment service didn't respond. Please try again." }, 504);
@@ -229,7 +248,7 @@ export const verifyTipPayment = async (c: Context) => {
     const valid = validatePaymentVerification(
       { order_id: razorpay_order_id, payment_id: razorpay_payment_id },
       razorpay_signature,
-      process.env.RAZORPAY_KEY_SECRET || "",
+      getRazorpayKeySecret(),
     );
     if (!valid) {
       return c.json({ error: "Payment verification failed" }, 400);
@@ -467,7 +486,7 @@ export const verifyTierSubscription = async (c: Context) => {
     const valid = validatePaymentVerification(
       { subscription_id: razorpay_subscription_id, payment_id: razorpay_payment_id },
       razorpay_signature,
-      process.env.RAZORPAY_KEY_SECRET || "",
+      getRazorpayKeySecret(),
     );
     if (!valid) {
       return c.json({ error: "Subscription verification failed" }, 400);
