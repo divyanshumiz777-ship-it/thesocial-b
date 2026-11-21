@@ -22,6 +22,8 @@ export interface PushPayload {
   body: string;
   actionUrl?: string;
   notificationId?: string;
+  /** How long FCM may hold the push for an offline phone (default: weeks). */
+  ttlSeconds?: number;
 }
 
 // Fire-and-forget from notificationController.createNotification — a push

@@ -1,3 +1,4 @@
+import { isPlaceholderEmail } from "./phoneAccount.ts";
 /**
  * Server-side enforcement of `settings.privacy.profileVisibility`.
  *
@@ -62,7 +63,8 @@ export function fullProfileView(user: any, opts: { includeEmail?: boolean } = {}
     _id: user._id,
     name: user.name,
     username: user.username ?? "",
-    ...(opts.includeEmail ? { email: user.email } : {}),
+    ...(opts.includeEmail ? { email: isPlaceholderEmail(user.email) ? "" : user.email } : {}),
+    ...(opts.includeEmail && user.phoneNumber ? { phoneNumber: user.phoneNumber } : {}),
     profilePic: user.profilePic ?? "",
     bannerUrl: user.bannerUrl ?? "",
     about: user.about ?? "",

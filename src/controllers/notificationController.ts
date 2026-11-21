@@ -103,6 +103,8 @@ export const createNotification = async (data: {
       body: data.message,
       actionUrl: data.actionUrl,
       notificationId: notification._id.toString(),
+      // A ring that arrives after the call is over is just confusing.
+      ...(data.type === "incoming_call" ? { ttlSeconds: 60 } : {}),
     };
     void sendPushToUser(data.recipient, pushPayload);
     void sendFcmToUser(data.recipient, pushPayload);

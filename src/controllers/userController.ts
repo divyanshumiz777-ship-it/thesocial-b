@@ -19,7 +19,14 @@ export const getAccountInfo = async (c: Context) => {
   if (!user) {
     return c.json({ error: "User not found" }, 404);
   }
-  return c.json({ hasPassword: !!user.password && user.provider === "credentials" });
+  // signInMethod tells Settings how to confirm sensitive actions (password,
+  // the account's email for Google, the phone number for phone accounts).
+  return c.json({
+    hasPassword: !!user.password && user.provider === "credentials",
+    signInMethod: user.provider === "credentials" ? "password" : user.provider === "phone" ? "phone" : "google",
+    phoneNumber: user.phoneNumber ?? null,
+    email: isPlaceholderEmail(user.email) ? "" : user.email,
+  });
 };
 
 export const getUserSettings = async (c: Context) => {
@@ -226,6 +233,9 @@ import { syncUserToAssistantIndex } from "../lib/chatServiceClient.ts";
 import { evictFromServerRooms } from "../lib/roomAccess.ts";
 import { normalizeUsername, usernameError } from "../lib/usernameRules.ts";
 import { ensureUsername, suggestUsernames, isDuplicateUsernameError } from "../lib/username.ts";
+import { isPlaceholderEmail } from "../lib/phoneAccount.ts";
+import { linkPhone, unlinkPhone } from "./phoneAuthController.ts";
+export { linkPhone, unlinkPhone };
 
 function computeCreatorLevel(followerCount: number): string {
   if (followerCount >= 10000) return "Top Creator";
@@ -1211,6 +1221,26 @@ export const checkUsername = async (c: Context) => {
         reason: "That username is taken.",
         suggestions: await suggestUsernames(username),
       },
+      200,
+    );
+  } catch (error) {
+    console.error("Error checking username:", error);
+    return c.json({ error: "Couldn't check that username" }, 500);
+  }
+};
+
+/**
+ * GET /user/username/available?username= — the same check for sign-up forms,
+ * where there is no account (and no token) yet.
+ */
+export const checkUsernamePublic = async (c: Context) => {
+  const username = normalizeUsername(c.req.query("username"));
+  const reason = usernameError(username);
+  if (reason) return c.json({ username, available: false, code: "INVALID", reason }, 200);
+  try {
+    if (!(await User.exists({ username }))) return c.json({ username, available: true }, 200);
+    return c.json(
+      { username, available: false, code: "TAKEN", reason: "That username is taken.", suggestions: await suggestUsernames(username) },
       200,
     );
   } catch (error) {

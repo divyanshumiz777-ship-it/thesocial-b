@@ -24,18 +24,81 @@ interface ServiceAccount {
   private_key: string;
 }
 
-let cachedServiceAccount: ServiceAccount | null = null;
+export type FcmConfigStatus = "ok" | "missing" | "invalid";
+
+let accountState: { account: ServiceAccount | null; status: FcmConfigStatus } | null = null;
+
+/**
+ * The service-account JSON, read tolerantly. It was a bare JSON.parse: a key
+ * pasted into a dashboard with real line breaks (instead of the JSON's own
+ * "\n" escapes), or base64-encoded, threw inside every send — and because
+ * sends are fire-and-forget, that failure was silent: no notification ever
+ * reached a phone and nothing said why.
+ */
+export function parseServiceAccount(raw: string): ServiceAccount | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const candidates = [text];
+  if (!text.startsWith("{")) {
+    try {
+      candidates.push(Buffer.from(text, "base64").toString("utf8").trim());
+    } catch {
+      /* not base64 */
+    }
+  }
+  // Real line breaks inside the private key's string -> escaped. Only inside
+  // that string: a pretty-printed JSON's own line breaks are valid as-is.
+  candidates.push(
+    ...candidates.map((c) =>
+      c.replace(/("private_key"\s*:\s*")([\s\S]*?)(")/, (_m, open: string, key: string, close: string) =>
+        `${open}${key.replace(/\r?\n/g, "\\n")}${close}`,
+      ),
+    ),
+  );
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as Partial<ServiceAccount>;
+      if (parsed?.project_id && parsed.client_email && parsed.private_key) {
+        // A key whose newlines arrived double-escaped ("\\n") won't sign.
+        const private_key = parsed.private_key.includes("\\n")
+          ? parsed.private_key.replace(/\\n/g, "\n")
+          : parsed.private_key;
+        return { project_id: parsed.project_id, client_email: parsed.client_email, private_key };
+      }
+    } catch {
+      /* try the next shape */
+    }
+  }
+  return null;
+}
 
 function getServiceAccount(): ServiceAccount | null {
-  if (cachedServiceAccount) return cachedServiceAccount;
-  if (!FIREBASE_SERVICE_ACCOUNT_JSON) return null;
-  cachedServiceAccount = JSON.parse(FIREBASE_SERVICE_ACCOUNT_JSON);
-  return cachedServiceAccount;
+  if (!accountState) {
+    const account = parseServiceAccount(FIREBASE_SERVICE_ACCOUNT_JSON);
+    const status: FcmConfigStatus = account ? "ok" : FIREBASE_SERVICE_ACCOUNT_JSON.trim() ? "invalid" : "missing";
+    accountState = { account, status };
+    if (status !== "ok" && process.env.NODE_ENV !== "test") {
+      console.error(
+        status === "missing"
+          ? "[push] FIREBASE_SERVICE_ACCOUNT_JSON is not set — Android push notifications are OFF"
+          : "[push] FIREBASE_SERVICE_ACCOUNT_JSON could not be read (expected the Firebase service-account JSON) — Android push notifications are OFF",
+      );
+    }
+  }
+  return accountState.account;
+}
+
+export function fcmConfigStatus(): FcmConfigStatus {
+  getServiceAccount();
+  return accountState!.status;
 }
 
 export function isFcmEnabled(): boolean {
-  return Boolean(FIREBASE_SERVICE_ACCOUNT_JSON);
+  return getServiceAccount() !== null;
 }
+
+// Say so at startup, not only on the first send nobody is watching.
+getServiceAccount();
 
 function base64url(input: Buffer | string): string {
   return (Buffer.isBuffer(input) ? input : Buffer.from(input))
@@ -85,23 +148,40 @@ async function getAccessToken(account: ServiceAccount): Promise<string> {
   return data.access_token;
 }
 
+export interface FcmSendResult {
+  configured: FcmConfigStatus;
+  devices: number;
+  sent: number;
+  /** Dead tokens (app uninstalled / token replaced) removed during this send. */
+  pruned: number;
+  failed: number;
+}
+
 // Fire-and-forget from notificationController.createNotification, same as
 // sendPushToUser — a dispatch failure (or the feature being unconfigured)
-// never blocks or fails notification creation.
-export async function sendFcmToUser(userId: string, payload: PushPayload): Promise<void> {
+// never blocks or fails notification creation. Never throws; the result is
+// for the "send a test notification" check.
+export async function sendFcmToUser(userId: string, payload: PushPayload): Promise<FcmSendResult> {
+  const result: FcmSendResult = { configured: fcmConfigStatus(), devices: 0, sent: 0, pruned: 0, failed: 0 };
   const account = getServiceAccount();
-  if (!account) return;
+  if (!account) return result;
 
-  const subscriptions = await PushSubscription.find({
-    user: userId,
-    platform: { $ne: "web" },
-    fcmToken: { $exists: true },
-  }).lean();
-  if (subscriptions.length === 0) return;
+  try {
+    const subscriptions = await PushSubscription.find({
+      user: userId,
+      platform: { $ne: "web" },
+      fcmToken: { $exists: true },
+    }).lean();
+    result.devices = subscriptions.length;
+    if (subscriptions.length === 0) return result;
 
-  const accessToken = await getAccessToken(account);
+    const accessToken = await getAccessToken(account);
 
-  await Promise.all(
+    // Calls are only worth ringing for a minute; everything else waits for
+    // the phone to come back online (FCM's default is four weeks).
+    const ttl = payload.ttlSeconds ? `${payload.ttlSeconds}s` : undefined;
+
+    await Promise.all(
     subscriptions.map(async (sub) => {
       try {
         const res = await fetch(
@@ -120,26 +200,46 @@ export async function sendFcmToUser(userId: string, payload: PushPayload): Promi
                   ...(payload.actionUrl ? { actionUrl: payload.actionUrl } : {}),
                   ...(payload.notificationId ? { notificationId: payload.notificationId } : {}),
                 },
-                android: { priority: "high" as const },
+                android: {
+                  priority: "high" as const,
+                  ...(ttl ? { ttl } : {}),
+                  // Sound + vibration, shown even when the app is closed.
+                  notification: {
+                    sound: "default",
+                    default_vibrate_timings: true,
+                    notification_priority: "PRIORITY_HIGH",
+                  },
+                },
               },
             }),
           },
         );
 
-        if (!res.ok) {
-          const errBody: any = await res.json().catch(() => ({}));
-          // FCM v1's documented signal that a token is dead (app
-          // uninstalled, token rotated) — same pruning webPush.ts does for a
-          // 404/410 Web Push response.
-          if (errBody?.error?.status === "UNREGISTERED" || errBody?.error?.status === "NOT_FOUND") {
-            await PushSubscription.deleteOne({ _id: sub._id }).catch(() => {});
-          } else {
-            console.error("FCM send failed for subscription", sub._id, res.status, errBody?.error?.status);
-          }
+        if (res.ok) {
+          result.sent += 1;
+          return;
+        }
+        const errBody: any = await res.json().catch(() => ({}));
+        // FCM v1's documented signal that a token is dead (app
+        // uninstalled, token rotated) — same pruning webPush.ts does for a
+        // 404/410 Web Push response.
+        if (errBody?.error?.status === "UNREGISTERED" || errBody?.error?.status === "NOT_FOUND") {
+          await PushSubscription.deleteOne({ _id: sub._id }).catch(() => {});
+          result.pruned += 1;
+        } else {
+          result.failed += 1;
+          console.error("FCM send failed for subscription", sub._id, res.status, errBody?.error?.status);
         }
       } catch (err) {
+        result.failed += 1;
         console.error("FCM send failed for subscription", sub._id, err);
       }
     }),
-  );
+    );
+  } catch (err) {
+    // Credentials rejected, Mongo down, ... — reported, never thrown.
+    result.failed = Math.max(result.failed, result.devices || 1);
+    console.error("FCM send failed:", err);
+  }
+  return result;
 }

@@ -56,6 +56,11 @@ export const CACHE_SKIP_PATH_PREFIXES: readonly string[] = [
   "/api/v1/user/friends", // always reflects current friend list
   "/api/v1/user/username", // availability must be live — a cached "available"
   // for a handle someone just took would let the form promise it
+  "/api/v1/status", // status feed/viewers change by the second (posts, views,
+  // expiry) and are per-viewer; sockets announce changes and clients refetch
+  "/api/v1/app-config", // feature switches read from env: flipping one on
+  // Render must take effect on the restart, not after a Redis entry (which
+  // survives restarts) expires
   "/api/v1/user/by-username/", // handle -> account: a rename must free the old
   // handle and resolve the new one immediately, not 10 minutes later
   "/api/v1/friends/requests/", // pending/sent requests must be fresh after accept/reject

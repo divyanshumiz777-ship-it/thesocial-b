@@ -23,6 +23,7 @@ import {
   TwoFactorCompleteSchema,
 } from "../lib/validators.ts";
 import { ensureUsername, saveNewUser } from "../lib/username.ts";
+import { isPlaceholderEmail } from "../lib/phoneAccount.ts";
 
 export const registerUser = async (
   c: Context<
@@ -90,13 +91,15 @@ export const registerUser = async (
 /**
  * Strips every credential field before a user document leaves the server.
  */
-function toPublicAuthUser(user: InstanceType<typeof User>) {
+export function toPublicAuthUser(user: InstanceType<typeof User>) {
   const userObject = user.toObject();
   delete userObject.password;
   delete userObject.twoFactorSecret;
   delete userObject.twoFactorBackupCodes;
   delete userObject.resetPasswordToken;
   delete userObject.resetPasswordExpires;
+  // A phone-only account's internal placeholder is not an email address.
+  if (isPlaceholderEmail(userObject.email)) userObject.email = "";
   return userObject;
 }
 

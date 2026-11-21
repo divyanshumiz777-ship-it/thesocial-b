@@ -1,13 +1,33 @@
 import { Context } from "hono";
 import { PushSubscription } from "../models/PushSubscription.ts";
 import { getVapidPublicKey, isPushEnabled } from "../lib/webPush.ts";
+import { isFcmEnabled, sendFcmToUser } from "../lib/fcmPush.ts";
 
 // Public — the frontend needs this before the user is necessarily even
 // signed in to decide whether to show a "enable notifications" prompt, and
 // a VAPID public key is not sensitive (it's sent to every browser's push
 // service on every subscribe call regardless).
 export const getPushConfig = async (c: Context) => {
-  return c.json({ enabled: isPushEnabled(), publicKey: getVapidPublicKey() });
+  // `fcm`: whether Android push can be sent at all (server credential) —
+  // a yes/no only, so a missing or unreadable key is visible from outside.
+  return c.json({ enabled: isPushEnabled(), publicKey: getVapidPublicKey(), fcm: isFcmEnabled() });
+};
+
+/**
+ * POST /api/v1/push/test — sends the caller a test notification on every
+ * phone registered to their account and says what happened, so "I'm not
+ * getting notifications" can be answered from the app itself: server not
+ * set up, no phone registered, sent, or the phone's registration was dead.
+ */
+export const sendTestPush = async (c: Context) => {
+  const user = c.get("user");
+  const result = await sendFcmToUser(user.id, {
+    title: "TheSocial",
+    body: "Test notification — notifications are working on this phone.",
+    actionUrl: "/",
+    ttlSeconds: 300,
+  });
+  return c.json(result);
 };
 
 export const subscribePush = async (c: Context) => {

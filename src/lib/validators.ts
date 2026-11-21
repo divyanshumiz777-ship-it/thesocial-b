@@ -75,8 +75,18 @@ export const resetPasswordSchema = z.object({
 export const accountActionSchema = z.object({
   password: z.string().optional(),
   confirmEmail: z.string().optional(),
+  confirmPhone: z.string().max(32).optional(),
   twoFactorCode: z.string().optional(),
   confirmText: z.string().optional(),
+});
+
+// Phone + SMS code sign-in (controllers/phoneAuthController.ts).
+export const phoneLoginSchema = z.object({
+  idToken: z.string().min(1, "idToken is required").max(4096),
+  name: z.string().trim().min(1).max(50).optional(),
+  // Optional chosen handle at sign-up; a free one is assigned if absent.
+  username: z.string().trim().max(31).optional(),
+  acceptedTerms: z.boolean().optional(),
 });
 
 export const twoFactorCompleteSchema = z.object({
@@ -89,6 +99,7 @@ export type LoginSchema = z.infer<typeof loginSchema>;
 export type ProviderLoginSchema = z.infer<typeof providerLoginSchema>;
 export type LinkProviderSchema = z.infer<typeof linkProviderSchema>;
 export type TwoFactorCompleteSchema = z.infer<typeof twoFactorCompleteSchema>;
+export type PhoneLoginSchema = z.infer<typeof phoneLoginSchema>;
 export type AccountActionSchema = z.infer<typeof accountActionSchema>;
 export type ForgotPasswordSchema = z.infer<typeof forgotPasswordSchema>;
 export type ResetPasswordSchema = z.infer<typeof resetPasswordSchema>;

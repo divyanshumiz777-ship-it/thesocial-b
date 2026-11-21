@@ -11,6 +11,10 @@ interface IUser extends Document {
   // (userController.ts::changeUsername) counts these. Auto-assignment
   // doesn't add an entry, so the first change is always allowed.
   usernameChangedAt?: Date[];
+  // E.164 ("+919876543210"), verified by SMS through Firebase — signs in to
+  // this account from the phone sign-in screen. Unique across accounts.
+  phoneNumber?: string;
+  phoneVerifiedAt?: Date;
   website?: string;
   location?: string;
   bannerUrl?: string;
@@ -97,6 +101,10 @@ interface IUser extends Document {
     language?: string;
     connectedAccounts?: Array<{ provider: string; accountId: string }>;
     mutedServers?: Types.ObjectId[];
+    /** Default audience for new status updates (models/Status.ts). */
+    statusPrivacy?: { mode?: "friends" | "except" | "only"; users?: Types.ObjectId[] };
+    /** People whose status updates are tucked under "Muted updates". */
+    mutedStatusUsers?: Types.ObjectId[];
     mutedConversations?: Types.ObjectId[];
     /** conversationId (string) -> theme name (e.g. "discord") or "custom:#RRGGBB".
      * Absence of a key means "no override, use the app theme" — this is a
@@ -139,6 +147,8 @@ const UserSchema = new Schema<IUser>({
     maxlength: 30,
   },
   usernameChangedAt: { type: [Date], default: undefined },
+  phoneNumber: { type: String, trim: true, unique: true, sparse: true },
+  phoneVerifiedAt: { type: Date },
   website: { type: String, trim: true, default: "", maxlength: 200 },
   location: { type: String, trim: true, default: "", maxlength: 100 },
   bannerUrl: { type: String, default: "" },
@@ -244,6 +254,11 @@ const UserSchema = new Schema<IUser>({
       },
     ],
     mutedServers: [{ type: Schema.Types.ObjectId, ref: "DiscordServer" }],
+    statusPrivacy: {
+      mode: { type: String, enum: ["friends", "except", "only"], default: "friends" },
+      users: [{ type: Schema.Types.ObjectId, ref: "User" }],
+    },
+    mutedStatusUsers: [{ type: Schema.Types.ObjectId, ref: "User" }],
     mutedConversations: [{ type: Schema.Types.ObjectId, ref: "Conversation" }],
     conversationThemes: { type: Map, of: String, default: undefined },
     serverNotificationOverrides: {

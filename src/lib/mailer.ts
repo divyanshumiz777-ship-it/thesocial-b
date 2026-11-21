@@ -1,3 +1,4 @@
+import { isPlaceholderEmail } from "./phoneAccount.ts";
 /**
  * Transactional email (password-reset codes) through Resend's HTTP API —
  * one fetch, no SDK or SMTP dependency (the same zero-dependency approach the
@@ -23,6 +24,8 @@ export interface MailMessage {
 }
 
 export async function sendMail(message: MailMessage): Promise<void> {
+  // Phone-only accounts carry an undeliverable placeholder address.
+  if (isPlaceholderEmail(message.to)) return;
   const apiKey = process.env.RESEND_API_KEY;
   const from = process.env.MAIL_FROM;
   if (!apiKey || !from) {

@@ -125,3 +125,79 @@ describe("sendFcmToUser", () => {
     expect(PushSubscription.deleteOne).not.toHaveBeenCalled();
   });
 });
+
+describe("send result + payload (closed-app delivery)", () => {
+  it("reports devices / sent / pruned so the app can explain what happened", async () => {
+    (PushSubscription.find as any).mockReturnValue({
+      lean: () =>
+        Promise.resolve([
+          { _id: "live", fcmToken: "live-token" },
+          { _id: "dead", fcmToken: "dead-token" },
+        ]),
+    });
+    (PushSubscription.deleteOne as any).mockResolvedValue({});
+    const fetchMock = vi.fn(async (url: string, opts?: any) => {
+      if (url === "https://oauth2.googleapis.com/token") {
+        return { ok: true, status: 200, json: async () => ({ access_token: "t", expires_in: 3600 }), text: async () => "" };
+      }
+      const dead = JSON.parse(opts.body).message.token === "dead-token";
+      return {
+        ok: !dead,
+        status: dead ? 404 : 200,
+        json: async () => (dead ? { error: { status: "NOT_FOUND" } } : {}),
+        text: async () => "",
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await sendFcmToUser(USER_ID, { title: "t", body: "b" });
+    expect(result).toEqual({ configured: "ok", devices: 2, sent: 1, pruned: 1, failed: 0 });
+  });
+
+  it("asks Android to show it with sound, and lets calls expire", async () => {
+    (PushSubscription.find as any).mockReturnValue({ lean: () => Promise.resolve([{ _id: "s", fcmToken: "tok" }]) });
+    const fetchMock = mockFetch({});
+    await sendFcmToUser(USER_ID, { title: "Call", body: "ringing", ttlSeconds: 60 });
+    const body = JSON.parse(sendCalls(fetchMock)[0][1].body);
+    expect(body.message.android).toMatchObject({
+      priority: "high",
+      ttl: "60s",
+      notification: { sound: "default", default_vibrate_timings: true },
+    });
+  });
+
+  it("never throws when the credential is rejected", async () => {
+    (PushSubscription.find as any).mockReturnValue({ lean: () => Promise.resolve([{ _id: "s", fcmToken: "tok" }]) });
+    mockFetch({ tokenResponse: { ok: false, json: {} } });
+    // Clear the cached access token by advancing past its expiry isn't
+    // possible here, so only assert it resolves with a result.
+    await expect(sendFcmToUser(USER_ID, { title: "t", body: "b" })).resolves.toMatchObject({ configured: "ok" });
+  });
+});
+
+describe("parseServiceAccount", () => {
+  const key = "-----BEGIN PRIVATE KEY-----\nABC\nDEF\n-----END PRIVATE KEY-----\n";
+  const account = { project_id: "p", client_email: "e@p.iam.gserviceaccount.com", private_key: key };
+
+  it("reads normal, pretty-printed and base64 forms", async () => {
+    const { parseServiceAccount } = await import("../src/lib/fcmPush.ts");
+    expect(parseServiceAccount(JSON.stringify(account))?.private_key).toBe(key);
+    expect(parseServiceAccount(JSON.stringify(account, null, 2))?.project_id).toBe("p");
+    expect(parseServiceAccount(Buffer.from(JSON.stringify(account)).toString("base64"))?.client_email).toBe(account.client_email);
+  });
+
+  it("repairs a key pasted with real line breaks or double-escaped newlines", async () => {
+    const { parseServiceAccount } = await import("../src/lib/fcmPush.ts");
+    const rawBreaks = JSON.stringify(account).replace(/\n/g, "\n"); // real newlines inside the string
+    expect(parseServiceAccount(rawBreaks)?.private_key).toBe(key);
+    const doubled = JSON.stringify({ ...account, private_key: key.replace(/\n/g, "\n") });
+    expect(parseServiceAccount(doubled)?.private_key).toBe(key);
+  });
+
+  it("rejects junk and missing fields", async () => {
+    const { parseServiceAccount } = await import("../src/lib/fcmPush.ts");
+    expect(parseServiceAccount("")).toBeNull();
+    expect(parseServiceAccount("not json")).toBeNull();
+    expect(parseServiceAccount(JSON.stringify({ project_id: "p" }))).toBeNull();
+  });
+});

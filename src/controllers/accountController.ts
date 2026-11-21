@@ -26,6 +26,7 @@ import {
   invalidateAfterUserUpdate,
 } from "../lib/cacheInvalidation.ts";
 import type { AccountActionSchema } from "../lib/validators.ts";
+import { phoneDigits } from "../lib/phoneAccount.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
 import { purgeRecommendationHistory } from "../lib/recommendationCleanup.ts";
 
@@ -61,6 +62,16 @@ async function confirmIdentity(
     }
     const ok = await argon2.verify(user.password, body.password).catch(() => false);
     if (!ok) return { status: 403, message: "That password isn't right.", code: "WRONG_PASSWORD" };
+  } else if (user.provider === "phone") {
+    // Phone accounts have neither a password nor a real email address;
+    // typing the account's phone number is the deliberate-action check.
+    if (!user.phoneNumber || phoneDigits(body.confirmPhone) !== phoneDigits(user.phoneNumber)) {
+      return {
+        status: 400,
+        message: "Type your account's phone number to confirm.",
+        code: "PHONE_CONFIRMATION_REQUIRED",
+      };
+    }
   } else if (body.confirmEmail?.trim().toLowerCase() !== user.email) {
     // Google accounts have no password; typing the account's email is the
     // deliberate-action check instead.
@@ -274,6 +285,9 @@ export const deleteAccount = async (
           username: 1,
           password: 1,
           providerAccountId: 1,
+          // Frees the number for a new sign-up, like the email above.
+          phoneNumber: 1,
+          phoneVerifiedAt: 1,
           twoFactorSecret: 1,
           twoFactorBackupCodes: 1,
           resetPasswordToken: 1,

@@ -58,6 +58,8 @@ function getLimit(path: string): { window: number; max: number } {
   // Catch-me-up is one LLM call per request too (its 60s response cache is
   // bypassed by any extra query param) — same tight budget as the assistant.
   if (path.startsWith("/api/v1/digest/")) return { window: 60_000, max: 20 };
+  // Tapping through friends' updates records a view per status.
+  if (path.startsWith("/api/v1/status")) return { window: 60_000, max: 240 };
   // Crash reports are unauthenticated and each stores up to ~17KB: at the
   // default 60/min one IP could fill the database. A real app reports a
   // handful of crashes, not one a second.

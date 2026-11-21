@@ -29,9 +29,11 @@ import {
   twoFactorVerifySchema,
   twoFactorDisableSchema,
   twoFactorRegenerateBackupCodesSchema,
+  phoneLoginSchema,
 } from "../lib/validators.ts";
 
 import { authMiddleware } from "../middleware/authMiddleware.ts";
+import { phoneLogin } from "../controllers/phoneAuthController.ts";
 
 export const authRouter = new Hono();
 
@@ -76,6 +78,13 @@ authRouter.post(
   "/reset-password",
   zValidator("json", resetPasswordSchema, handleValidationError),
   resetPassword,
+);
+
+// Phone number + SMS code (verified by Firebase on the device).
+authRouter.post(
+  "/phone",
+  zValidator("json", phoneLoginSchema, handleValidationError),
+  phoneLogin,
 );
 
 // Second half of a 2FA sign-in that started at /provider-login.

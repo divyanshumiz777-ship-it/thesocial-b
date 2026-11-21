@@ -23,6 +23,9 @@ import {
   checkUsername,
   changeUsername,
   getUserByUsername,
+  linkPhone,
+  unlinkPhone,
+  checkUsernamePublic,
 } from "../controllers/userController.ts";
 import {
   updateCustomStatus,
@@ -45,8 +48,11 @@ userRouter.get("/user-detail/:id/communities", authMiddleware, getUserCommunitie
 userRouter.put("/user-detail/:id", authMiddleware, editUser);
 userRouter.put("/profile/:id", authMiddleware, updateProfile);
 userRouter.get("/username/check", authMiddleware, checkUsername);
+userRouter.get("/username/available", checkUsernamePublic);
 userRouter.put("/username", authMiddleware, changeUsername);
 userRouter.get("/by-username/:username", getUserByUsername);
+userRouter.post("/phone", authMiddleware, linkPhone);
+userRouter.delete("/phone", authMiddleware, unlinkPhone);
 userRouter.get("/account-info", authMiddleware, getAccountInfo);
 userRouter.put(
   "/change-password",
