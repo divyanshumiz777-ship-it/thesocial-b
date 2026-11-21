@@ -24,6 +24,7 @@ export function broadcastProfileChange(user: {
   name?: string;
   profilePic?: string;
   about?: string;
+  username?: string;
 }) {
   let io;
   try {
@@ -41,6 +42,7 @@ export function broadcastProfileChange(user: {
     name: user.name,
     profilePic,
     about: user.about,
+    ...(user.username ? { username: user.username } : {}),
     timestamp: Date.now(),
   });
 

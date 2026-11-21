@@ -20,6 +20,9 @@ import {
   updateLastSeen,
   updateProfile,
   getUserCommunities,
+  checkUsername,
+  changeUsername,
+  getUserByUsername,
 } from "../controllers/userController.ts";
 import {
   updateCustomStatus,
@@ -41,6 +44,9 @@ userRouter.get("/user-detail/:id", getUser);
 userRouter.get("/user-detail/:id/communities", authMiddleware, getUserCommunities);
 userRouter.put("/user-detail/:id", authMiddleware, editUser);
 userRouter.put("/profile/:id", authMiddleware, updateProfile);
+userRouter.get("/username/check", authMiddleware, checkUsername);
+userRouter.put("/username", authMiddleware, changeUsername);
+userRouter.get("/by-username/:username", getUserByUsername);
 userRouter.get("/account-info", authMiddleware, getAccountInfo);
 userRouter.put(
   "/change-password",

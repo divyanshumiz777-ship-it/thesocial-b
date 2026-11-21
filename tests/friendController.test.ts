@@ -50,8 +50,14 @@ vi.mock("../src/controllers/notificationController.ts", () => {
 const flushBackgroundWork = () => new Promise((resolve) => setImmediate(resolve));
 
 const emit = vi.fn();
+const toRoom = vi.fn();
 vi.mock("../src/config/socket.ts", () => ({
-  getIoInstance: vi.fn(() => ({ to: () => ({ emit }) })),
+  getIoInstance: vi.fn(() => ({
+    to: (room: string) => {
+      toRoom(room);
+      return { emit };
+    },
+  })),
 }));
 
 import User from "../src/models/User.ts";
@@ -63,6 +69,7 @@ import {
 import {
   sendFriendRequest,
   acceptFriendRequest,
+  rejectFriendRequest,
 } from "../src/controllers/friendController.ts";
 
 const SENDER_ID = "507f1f77bcf86cd799439001";
@@ -171,5 +178,52 @@ describe("acceptFriendRequest — push notification delivery", () => {
       SENDER_ID,
       { _id: "notif1" }
     );
+  });
+});
+
+describe("accept/reject reach the SENDER after populate()", () => {
+  // populate() swaps `sender` for a user document, whose toString() prints
+  // the whole document — the events and the notification used to be
+  // addressed to that text, so the sender's Sent list never updated.
+  function requestThatPopulates() {
+    const req: any = {
+      _id: REQUEST_ID,
+      sender: { toString: () => SENDER_ID },
+      receiver: { toString: () => RECEIVER_ID },
+      status: "pending",
+      save: vi.fn().mockResolvedValue(true),
+      toObject: () => ({ _id: REQUEST_ID }),
+    };
+    req.populate = vi.fn().mockImplementation(async () => {
+      req.sender = { _id: SENDER_ID, name: "Original Sender", toString: () => "{ _id: ..., name: 'Original Sender' }" };
+      req.receiver = { _id: RECEIVER_ID, name: "Accepting User", toString: () => "{ _id: ..., name: 'Accepting User' }" };
+    });
+    return req;
+  }
+
+  it("accept: event and notification go to the sender's id", async () => {
+    (FriendRequest.findById as any).mockResolvedValue(requestThatPopulates());
+    (User.findByIdAndUpdate as any).mockResolvedValue(true);
+    (User.findById as any).mockImplementation(() => selectResolves({ name: "Someone" }));
+
+    const { c, calls } = mockContext({ userId: RECEIVER_ID, params: { requestId: REQUEST_ID } });
+    await acceptFriendRequest(c);
+    await flushBackgroundWork();
+
+    expect(calls[0].status).toBe(200);
+    expect(toRoom).toHaveBeenCalledWith(SENDER_ID);
+    expect(toRoom).toHaveBeenCalledWith(RECEIVER_ID);
+    expect(toRoom.mock.calls.every(([room]) => room === SENDER_ID || room === RECEIVER_ID)).toBe(true);
+    expect(createNotification).toHaveBeenCalledWith(expect.objectContaining({ recipient: SENDER_ID }));
+  });
+
+  it("reject: event goes to the sender's id", async () => {
+    (FriendRequest.findById as any).mockResolvedValue(requestThatPopulates());
+    const { c, calls } = mockContext({ userId: RECEIVER_ID, params: { requestId: REQUEST_ID } });
+    await rejectFriendRequest(c);
+
+    expect(calls[0].status).toBe(200);
+    expect(toRoom).toHaveBeenCalledWith(SENDER_ID);
+    expect(emit).toHaveBeenCalledWith("friend_request_rejected", expect.anything());
   });
 });

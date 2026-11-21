@@ -70,7 +70,8 @@ export function fullProfileView(user: any, opts: { includeEmail?: boolean } = {}
     location: user.location ?? "",
     verified: !!user.verified,
     createdAt: user.createdAt,
-    lastSeen: user.lastSeen,
+    // lastSeen is served only by POST /presence/last-seen, which applies the
+    // owner's privacy choice (lib/lastSeenPrivacy.ts).
     customStatus: user.customStatus,
     visibility: getProfileVisibility(user),
     restricted: false,

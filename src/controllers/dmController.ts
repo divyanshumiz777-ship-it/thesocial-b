@@ -464,7 +464,7 @@ export const findOrRestoreDm = async (c: Context) => {
 
     const populated = await Conversation.findById(conversation._id).populate({
       path: "participants",
-      select: "name profilePic lastSeen settings",
+      select: "name profilePic settings",
       match: { _id: { $ne: currentUserId } },
     });
     if (!populated) return c.json({ error: "Conversation not found" }, 404);
@@ -942,7 +942,7 @@ export const getHiddenConversations = async (c: Context) => {
     })
       .populate({
         path: "participants",
-        select: "name profilePic lastSeen",
+        select: "name profilePic",
         match: { _id: { $ne: userId } },
       })
       .sort({ updatedAt: -1 })
@@ -1313,7 +1313,7 @@ export const getBlockedUsers = async (c: Context) => {
   try {
     const user = await User.findById(currentUser.id).populate(
       "blockedUsers",
-      "name username profilePic about lastSeen"
+      "name username profilePic about"
     );
 
     if (!user) {
@@ -1326,7 +1326,6 @@ export const getBlockedUsers = async (c: Context) => {
       username: blockedUser.username ?? "",
       profilePic: blockedUser.profilePic,
       about: blockedUser.about,
-      lastSeen: blockedUser.lastSeen,
     }));
 
     return c.json(
@@ -1486,7 +1485,7 @@ export const getMutedUsers = async (c: Context) => {
   try {
     const user = await User.findById(currentUser.id).populate(
       "mutedUsers",
-      "name username profilePic about lastSeen"
+      "name username profilePic about"
     );
 
     if (!user) {
@@ -1499,7 +1498,6 @@ export const getMutedUsers = async (c: Context) => {
       username: mutedUser.username ?? "",
       profilePic: mutedUser.profilePic,
       about: mutedUser.about,
-      lastSeen: mutedUser.lastSeen,
     }));
 
     return c.json(

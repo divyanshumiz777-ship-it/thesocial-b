@@ -1,9 +1,16 @@
 import mongoose, { Schema, Document, Types } from "mongoose";
+import { usernameBaseFromName, usernameCandidates, fallbackUsername } from "../lib/usernameRules.ts";
 
 interface IUser extends Document {
   name: string;
   email: string;
+  // Unique public @handle (lib/usernameRules.ts). Assigned automatically at
+  // sign-up (save hook below) and changeable in profile settings.
   username?: string;
+  // When the user changed their handle themselves — the change cooldown
+  // (userController.ts::changeUsername) counts these. Auto-assignment
+  // doesn't add an entry, so the first change is always allowed.
+  usernameChangedAt?: Date[];
   website?: string;
   location?: string;
   bannerUrl?: string;
@@ -78,6 +85,8 @@ interface IUser extends Document {
     privacy?: {
       profileVisibility?: "public" | "private" | "friends";
       allowDMRequests?: boolean;
+      /** Who may see lastSeen — see lib/lastSeenPrivacy.ts. */
+      lastSeenVisibility?: "everyone" | "friends" | "nobody";
     };
     notifications?: {
       email?: boolean;
@@ -126,8 +135,10 @@ const UserSchema = new Schema<IUser>({
   username: {
     type: String,
     trim: true,
+    lowercase: true,
     maxlength: 30,
   },
+  usernameChangedAt: { type: [Date], default: undefined },
   website: { type: String, trim: true, default: "", maxlength: 200 },
   location: { type: String, trim: true, default: "", maxlength: 100 },
   bannerUrl: { type: String, default: "" },
@@ -196,6 +207,11 @@ const UserSchema = new Schema<IUser>({
         default: "public",
       },
       allowDMRequests: { type: Boolean, default: true },
+      lastSeenVisibility: {
+        type: String,
+        enum: ["everyone", "friends", "nobody"],
+        default: "everyone",
+      },
     },
     notifications: {
       email: { type: Boolean, default: true },
@@ -256,6 +272,34 @@ UserSchema.index({ provider: 1, providerAccountId: 1 });
 // getServerById and getMessagesByChannelId — the two busiest reads — and
 // without this multikey index it scanned the entire users collection.
 UserSchema.index({ blockedUsers: 1 });
+
+// Every new account gets a handle. Only for brand-new documents: an existing
+// one loaded with a projection that leaves `username` out would otherwise
+// look handle-less and get a new one written over its real handle. Older
+// handle-less accounts get one at sign-in (lib/username.ts::ensureUsername)
+// or from migration 014. Never blocks the save — worst case the account
+// starts without a handle and receives one at its next sign-in.
+UserSchema.pre("save", async function () {
+  if (!this.isNew || this.username || this.accountStatus === "deleted") return;
+  try {
+    const model = this.constructor as mongoose.Model<IUser>;
+    const base = usernameBaseFromName(this.name);
+    for (let round = 0; round < 2; round++) {
+      const candidates = usernameCandidates(base, 8);
+      const taken = new Set(
+        (await model.find({ username: { $in: candidates } }).distinct("username")) as string[],
+      );
+      const free = candidates.find((c) => !taken.has(c));
+      if (free) {
+        this.username = free;
+        return;
+      }
+    }
+    this.username = fallbackUsername(this._id);
+  } catch (err) {
+    console.error("[User] could not pick a username at sign-up:", err);
+  }
+});
 
 const User = mongoose.model<IUser>("User", UserSchema);
 

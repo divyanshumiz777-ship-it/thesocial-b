@@ -639,11 +639,13 @@ async function startServer() {
     const finalizeOffline = async (userId: string) => {
       onlineUsers.delete(userId);
       const lastSeen = new Date();
+      // No lastSeen here: this goes to EVERY connected client, so it can't
+      // honour the user's "who can see my last seen" choice. Clients ask
+      // POST /presence/last-seen, which does (lib/lastSeenPrivacy.ts).
       io.emit("presence:update", {
         userId,
         online: false,
         ts: lastSeen.getTime(),
-        lastSeen: lastSeen.toISOString(),
       });
       try {
         // lastDisconnectedAt is distinct from lastSeen: lastSeen is also

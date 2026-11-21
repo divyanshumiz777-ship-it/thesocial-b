@@ -14,7 +14,7 @@ export function redactParticipant(p: any) {
     name: p.name,
     // No email: the other participant's address is never exposed to peers.
     profilePic: visibility === "private" ? "" : (p.profilePic ?? ""),
-    lastSeen: p.lastSeen,
+    // No lastSeen — see lib/lastSeenPrivacy.ts.
   };
 }
 

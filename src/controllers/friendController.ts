@@ -17,6 +17,7 @@ import {
 } from "./notificationController.ts";
 import { isFriendRequestBlocked } from "../lib/serverPrivacy.ts";
 import { ACTIVE_ACCOUNT_FILTER, isInactiveAccount, inactiveAccountResponse } from "../lib/accountStatus.ts";
+import { escapeRegex } from "../lib/safeRegex.ts";
 
 export const sendFriendRequest = async (c: Context) => {
   try {
@@ -187,7 +188,7 @@ export const getPendingRequests = async (c: Context) => {
       receiver: userId,
       status: "pending",
     })
-      .populate("sender", "name username profilePic lastSeen")
+      .populate("sender", "name username profilePic")
       .sort({ createdAt: -1 })
       .limit(50);
 
@@ -207,7 +208,7 @@ export const getSentRequests = async (c: Context) => {
       sender: userId,
       status: "pending",
     })
-      .populate("receiver", "name username profilePic lastSeen")
+      .populate("receiver", "name username profilePic")
       .sort({ createdAt: -1 })
       .limit(50);
 
@@ -242,6 +243,13 @@ export const acceptFriendRequest = async (c: Context) => {
 
     friendRequest.status = "accepted";
     await friendRequest.save();
+    // Read the ids BEFORE populate(): afterwards `sender` is a user
+    // document, and its toString() is the whole document printed out, not
+    // the id — the "accepted" event and notification were being addressed
+    // to that text, so the sender never heard about it (their Sent list kept
+    // the request until a reload, and Cancel then failed with "already
+    // accepted").
+    const senderId = friendRequest.sender.toString();
 
     await User.findByIdAndUpdate(friendRequest.sender, {
       $addToSet: { friends: friendRequest.receiver },
@@ -257,10 +265,10 @@ export const acceptFriendRequest = async (c: Context) => {
     ]);
 
     const sender = await User.findById(friendRequest.sender).select(
-      "name username profilePic lastSeen"
+      "name username profilePic"
     );
     const receiver = await User.findById(friendRequest.receiver).select(
-      "name username profilePic lastSeen"
+      "name username profilePic"
     );
 
     const io = getIoInstance();
@@ -270,7 +278,7 @@ export const acceptFriendRequest = async (c: Context) => {
       newFriend: sender,
     });
 
-    io.to(friendRequest.sender.toString()).emit("friend_request_accepted", {
+    io.to(senderId).emit("friend_request_accepted", {
       friendRequest: friendRequest.toObject(),
       newFriend: receiver,
     });
@@ -282,7 +290,7 @@ export const acceptFriendRequest = async (c: Context) => {
     const accepterName = receiver?.name || "Someone";
     // Not awaited — the response doesn't include it (see notifyInBackground).
     notifyInBackground(io, {
-      recipient: friendRequest.sender.toString(),
+      recipient: senderId,
       sender: userId,
       type: "friend_accepted",
       title: "Friend request accepted",
@@ -327,6 +335,7 @@ export const rejectFriendRequest = async (c: Context) => {
 
     friendRequest.status = "rejected";
     await friendRequest.save();
+    const senderId = friendRequest.sender.toString(); // before populate() — see acceptFriendRequest
 
     await friendRequest.populate([
       { path: "sender", select: "name username profilePic" },
@@ -334,7 +343,7 @@ export const rejectFriendRequest = async (c: Context) => {
     ]);
 
     const io = getIoInstance();
-    io.to(friendRequest.sender.toString()).emit("friend_request_rejected", {
+    io.to(senderId).emit("friend_request_rejected", {
       friendRequest: friendRequest.toObject(),
     });
 
@@ -403,7 +412,7 @@ export const getFriendsList = async (c: Context) => {
 
     const userDoc = await User.findById(userId).populate(
       "friends",
-      "name username profilePic lastSeen"
+      "name username profilePic"
     );
 
     if (!userDoc) {
@@ -439,9 +448,16 @@ export const getOnlineFriends = async (c: Context) => {
     const now = new Date();
     const fiveMinutesAgo = new Date(now.getTime() - 5 * 60000);
 
-    const onlineFriends = (userDoc.friends || []).filter((friend: any) => {
-      return new Date(friend.lastSeen) > fiveMinutesAgo;
-    });
+    // lastSeen is read to decide "online" but not returned (privacy — see
+    // lib/lastSeenPrivacy.ts).
+    const onlineFriends = (userDoc.friends || [])
+      .filter((friend: any) => new Date(friend.lastSeen) > fiveMinutesAgo)
+      .map((friend: any) => ({
+        _id: friend._id,
+        name: friend.name,
+        username: friend.username,
+        profilePic: friend.profilePic,
+      }));
 
     return c.json({
       count: onlineFriends.length,
@@ -544,7 +560,7 @@ export const getUserProfile = async (c: Context) => {
     const [userProfile, currentUser, followEdge, pendingRequest] =
       await Promise.all([
         User.findById(userId).select(
-          "name profilePic lastSeen about customStatus settings accountStatus"
+          "name profilePic about customStatus settings accountStatus"
         ),
         // Only `friends` is read — not the viewer's whole document.
         User.findById(currentUserId).select("friends"),
@@ -624,20 +640,63 @@ export const searchUsers = async (c: Context) => {
     );
 
     // Part 9: blocked users (either direction) must not be findable/addable.
-    // Text index covers name/username/email/about (weighted), so "creator
-    // search by bio/topic" and @username search both land here.
-    const users = await User.find(
-      {
-        $text: { $search: query },
-        _id: { $ne: currentUserId, $nin: myBlocked },
-        blockedUsers: { $ne: currentUserId },
-        ...ACTIVE_ACCOUNT_FILTER,
-      },
-      { score: { $meta: "textScore" } }
-    )
-      .sort({ score: { $meta: "textScore" } })
-      .select("name username profilePic lastSeen about verified customStatus settings")
-      .limit(onlyCreators ? 60 : 20);
+    const baseFilter = {
+      _id: { $ne: currentUserId, $nin: myBlocked },
+      blockedUsers: { $ne: currentUserId },
+      ...ACTIVE_ACCOUNT_FILTER,
+    };
+    const fields = "name username profilePic about verified customStatus settings";
+    const limit = onlyCreators ? 60 : 20;
+
+    // Three passes, ranked in this order:
+    //  1. @handle prefix — "ma" finds @maya as you type. Handles are stored
+    //     lowercase, so an anchored, case-sensitive prefix uses the
+    //     username index instead of scanning.
+    //  2. a word of the display name starting with the query ("mish" finds
+    //     "Divyanshu Mishra").
+    //  3. full-text over name/username/about, for bio/topic searches — whole
+    //     words only, which is why it can't serve typeahead on its own.
+    // A query starting with "@" means "this handle": only pass 1 runs.
+    const raw = query.trim().slice(0, 64);
+    const handleOnly = raw.startsWith("@");
+    const handle = raw.replace(/^@+/, "").toLowerCase().replace(/[^a-z0-9._]/g, "");
+    const words = raw.replace(/^@+/, "").trim();
+
+    const [byHandle, byName, byText] = await Promise.all([
+      handle
+        ? User.find({ ...baseFilter, username: { $regex: `^${escapeRegex(handle)}` } })
+            .select(fields)
+            .limit(limit)
+        : Promise.resolve([]),
+      !handleOnly && words
+        ? User.find({ ...baseFilter, name: { $regex: `(^|\\s)${escapeRegex(words)}`, $options: "i" } })
+            .select(fields)
+            .limit(limit)
+        : Promise.resolve([]),
+      !handleOnly && words
+        ? User.find({ ...baseFilter, $text: { $search: words } }, { score: { $meta: "textScore" } })
+            .sort({ score: { $meta: "textScore" } })
+            .select(fields)
+            .limit(limit)
+        : Promise.resolve([]),
+    ]);
+
+    // Exact handle first, then closer (shorter) handle matches, then names,
+    // then full-text; each person once.
+    byHandle.sort(
+      (a, b) =>
+        Number(b.username === handle) - Number(a.username === handle) ||
+        (a.username?.length ?? 0) - (b.username?.length ?? 0),
+    );
+    const seen = new Set<string>();
+    const users = [...byHandle, ...byName, ...byText]
+      .filter((u) => {
+        const key = u._id.toString();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .slice(0, limit);
 
     // The three enrichment reads only depend on the result set, so they run
     // concurrently (they used to be three sequential round trips). They're

@@ -792,7 +792,7 @@ export const getGroupMembers = async (c: Context) => {
 
     const group = await Group.findById(groupId).populate(
       "participants",
-      "name username profilePic status lastSeen"
+      "name username profilePic status"
     );
 
     if (!group) return c.json({ error: "Group not found" }, 404);
@@ -813,7 +813,6 @@ export const getGroupMembers = async (c: Context) => {
       username: p.username ?? "",
       profilePic: p.profilePic,
       status: p.status,
-      lastSeen: p.lastSeen,
       isOwner: p._id.toString() === group.owner?.toString(),
       isAdmin: group.admins?.some(
         (a: any) => a.toString() === p._id.toString()
@@ -957,7 +956,7 @@ export const getGroup = async (c: Context) => {
       // they go out together instead of as three sequential steps.
       const [, messages] = await Promise.all([
         group.populate([
-          { path: "participants", select: "name profilePic status lastSeen" },
+          { path: "participants", select: "name profilePic status" },
           { path: "owner", select: "name profilePic" },
         ]),
         // Excludes messages this user has "for-me" deleted from their own

@@ -21,7 +21,7 @@ import {
   isChatServiceEnabled,
 } from "../lib/chatServiceClient.ts";
 import logger from "../lib/logger.ts";
-import { deriveVideoThumbnailUrl, isOwnCloudinaryUrl } from "../lib/cloudinary.ts";
+import { deriveVideoThumbnailUrl, isOwnCloudinaryUrl, pregenerateReelRenditions } from "../lib/cloudinary.ts";
 import { getProfileVisibility } from "../lib/profilePrivacy.ts";
 import { getAllowedOrigins } from "../lib/corsOrigins.ts";
 
@@ -449,6 +449,9 @@ export const createReel = async (c: Context) => {
     await reel.populate("creator_id", "name profilePic");
 
     void generateReelCaptionsAsync(reel._id.toString(), videoUrl);
+    // Smaller versions for viewers on slow connections (the app's reel
+    // quality setting) — built in the background so they're ready.
+    pregenerateReelRenditions(videoUrl);
 
     // Index the reel so it is findable by caption/tags right away (mirrors the
     // forwardDeleteContent call in the soft-delete path below). The chunker

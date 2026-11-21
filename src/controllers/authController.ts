@@ -22,6 +22,7 @@ import {
   LinkProviderSchema,
   TwoFactorCompleteSchema,
 } from "../lib/validators.ts";
+import { ensureUsername, saveNewUser } from "../lib/username.ts";
 
 export const registerUser = async (
   c: Context<
@@ -60,7 +61,7 @@ export const registerUser = async (
       }
     }
 
-    await newUser.save();
+    await saveNewUser(newUser);
     const token = signAppJwt({
       id: String(newUser._id),
       email: newUser.email,
@@ -237,6 +238,7 @@ export const providerLogin = async (
         }
 
         await reactivateIfDeactivated(existingUser);
+        await ensureUsername(existingUser);
         const token = signAppJwt({
           id: String(existingUser._id),
           email: existingUser.email,
@@ -271,7 +273,7 @@ export const providerLogin = async (
         emailVerified: true,
         termsAcceptedAt: body.acceptedTerms ? new Date() : undefined,
       });
-      await newUser.save();
+      await saveNewUser(newUser);
       const token = signAppJwt({
         id: String(newUser._id),
         email: newUser.email,
@@ -327,6 +329,7 @@ export const completeTwoFactorLogin = async (
     }
 
     await reactivateIfDeactivated(user);
+    await ensureUsername(user);
     const token = signAppJwt({ id: String(user._id), email: user.email });
     return c.json({ user: toPublicAuthUser(user), token }, 200);
   } catch (error) {
@@ -451,6 +454,7 @@ export const loginUser = async (
     }
 
     await reactivateIfDeactivated(user);
+    await ensureUsername(user);
     const userObject = toPublicAuthUser(user);
 
     const token = signAppJwt({
@@ -476,8 +480,13 @@ export const refreshSession = async (c: Context) => {
   const session = c.get("user") as { id?: string } | undefined;
   if (!session?.id) return c.json({ message: "Unauthorized" }, 401);
   try {
-    const user = await User.findById(session.id).select("email").lean<{ email?: string } | null>();
+    const user = await User.findById(session.id)
+      .select("email name username accountStatus")
+      .lean<{ _id: unknown; email?: string; name?: string; username?: string; accountStatus?: string } | null>();
     if (!user?.email) return c.json({ message: "Unauthorized" }, 401);
+    // Long-lived app sessions never pass through sign-in again — give an
+    // account created before handles existed one here too.
+    await ensureUsername(user);
     return c.json({ token: signAppJwt({ id: session.id, email: user.email }) }, 200);
   } catch (error) {
     console.error("refreshSession error:", error);

@@ -54,6 +54,10 @@ export const CACHE_SKIP_PATH_PREFIXES: readonly string[] = [
   // test/dev cycle) would show the wrong form state or a confusing error
   "/api/v1/auth/", // never cache auth
   "/api/v1/user/friends", // always reflects current friend list
+  "/api/v1/user/username", // availability must be live — a cached "available"
+  // for a handle someone just took would let the form promise it
+  "/api/v1/user/by-username/", // handle -> account: a rename must free the old
+  // handle and resolve the new one immediately, not 10 minutes later
   "/api/v1/friends/requests/", // pending/sent requests must be fresh after accept/reject
   "/api/v1/friends/", // friend list via friend routes
   "/api/v1/user/user-servers", // cache runs before authMiddleware → key is "anonymous",

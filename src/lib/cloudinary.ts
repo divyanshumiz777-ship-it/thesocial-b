@@ -63,6 +63,37 @@ export function deriveVideoThumbnailUrl(videoUrl: string): string | undefined {
   return `${base}so_0/${versionSegment}${publicIdPath}.jpg`;
 }
 
+// Lower-quality reel renditions, exactly as the app requests them (mobile
+// src/lib/reelQuality.ts REEL_TRANSFORMS, always as .mp4) — keep in sync, or
+// the app asks for a version nobody pre-built and the first viewer waits for
+// Cloudinary to transcode it.
+export const REEL_RENDITION_TRANSFORMS = [
+  "c_limit,h_1280,q_auto:good,w_1280", // Medium (720p)
+  "c_limit,h_854,q_auto:eco,w_854", // Low (480p)
+] as const;
+
+/**
+ * Asks Cloudinary to build a new reel's Medium and Low renditions in the
+ * background (eager_async), so viewers on slower connections get a ready
+ * smaller file instead of waiting on a first-request transcode. Fire and
+ * forget: if it fails, Cloudinary still builds a rendition on first request.
+ */
+export function pregenerateReelRenditions(videoUrl: string): void {
+  const match = videoUrl.match(CLOUDINARY_VIDEO_URL_PATTERN);
+  if (!match || !process.env.CLOUDINARY_API_SECRET) return;
+  const publicId = match[3];
+  cloudinary.uploader
+    .explicit(publicId, {
+      type: "upload",
+      resource_type: "video",
+      eager: REEL_RENDITION_TRANSFORMS.map((t) => ({ raw_transformation: t, format: "mp4" })),
+      eager_async: true,
+    })
+    .catch((err: unknown) => {
+      console.warn("[cloudinary] reel rendition pre-build failed:", (err as { message?: string })?.message ?? err);
+    });
+}
+
 /**
  * True only for an https delivery URL on res.cloudinary.com, inside THIS
  * app's cloud and of one of the given resource types — i.e. something our

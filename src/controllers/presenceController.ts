@@ -1,5 +1,9 @@
 import { Context } from "hono";
 import { getIoInstance } from "../config/socket.ts";
+import mongoose from "mongoose";
+import User from "../models/User.ts";
+import { isInactiveAccount } from "../lib/accountStatus.ts";
+import { canSeeLastSeen } from "../lib/lastSeenPrivacy.ts";
 
 // Called from a `pagehide` listener via `fetch(..., { keepalive: true })` —
 // the one signal that reliably survives an abrupt tab/browser close, unlike
@@ -54,4 +58,52 @@ export const markSelfOffline = async (c: Context) => {
     console.error("markSelfOffline: failed to disconnect socket:", err);
   }
   return c.json({ success: true });
+};
+
+/**
+ * POST /api/v1/presence/last-seen { userIds: string[] } — the only place
+ * another user's last-seen time is served, so their privacy choice
+ * (settings.privacy.lastSeenVisibility, lib/lastSeenPrivacy.ts) is applied
+ * in exactly one spot. Hidden, blocked (either way) or deactivated -> null.
+ * Batched so a list of people costs one request.
+ */
+export const getLastSeen = async (c: Context) => {
+  const viewerId: string = c.get("user").id;
+  let body: { userIds?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "Send { userIds: [...] }" }, 400);
+  }
+  const ids = Array.isArray(body?.userIds)
+    ? [...new Set(body.userIds.map(String).filter((id) => mongoose.Types.ObjectId.isValid(id)))].slice(0, 100)
+    : [];
+  if (ids.length === 0) return c.json({ lastSeen: {} });
+
+  try {
+    const [viewer, targets] = await Promise.all([
+      User.findById(viewerId).select("friends blockedUsers").lean<{ friends?: unknown[]; blockedUsers?: unknown[] } | null>(),
+      User.find({ _id: { $in: ids } })
+        .select("lastSeen settings.privacy.lastSeenVisibility blockedUsers accountStatus")
+        .lean<any[]>(),
+    ]);
+    const friendIds = new Set((viewer?.friends ?? []).map(String));
+    const blockedByMe = new Set((viewer?.blockedUsers ?? []).map(String));
+
+    const lastSeen: Record<string, string | null> = {};
+    for (const id of ids) lastSeen[id] = null;
+    for (const t of targets) {
+      const id = String(t._id);
+      const hidden =
+        isInactiveAccount(t) ||
+        blockedByMe.has(id) ||
+        (t.blockedUsers ?? []).some((b: unknown) => String(b) === viewerId) ||
+        !canSeeLastSeen(t, viewerId, friendIds.has(id));
+      lastSeen[id] = hidden || !t.lastSeen ? null : new Date(t.lastSeen).toISOString();
+    }
+    return c.json({ lastSeen });
+  } catch (err) {
+    console.error("getLastSeen failed:", err);
+    return c.json({ error: "Couldn't load last seen" }, 500);
+  }
 };

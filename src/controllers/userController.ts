@@ -94,6 +94,19 @@ export const updateUserSettings = async (c: Context) => {
             update["settings.notifications.push"] = notif.push;
           if (["all", "mentions", "none"].includes(notif.level))
             update["settings.notifications.level"] = notif.level;
+        } else if (field === "privacy" && typeof body[field] === "object") {
+          // Dotted, validated per-field paths — same reason as notifications
+          // above. `settings.privacy` used to be $set as a whole, unchecked
+          // object: saving profile visibility from the profile editor wiped
+          // every other privacy choice (including who can see last seen), and
+          // any extra keys in the body were written straight into the doc.
+          const privacy = body[field] || {};
+          if (["public", "private", "friends"].includes(privacy.profileVisibility))
+            update["settings.privacy.profileVisibility"] = privacy.profileVisibility;
+          if (typeof privacy.allowDMRequests === "boolean")
+            update["settings.privacy.allowDMRequests"] = privacy.allowDMRequests;
+          if (["everyone", "friends", "nobody"].includes(privacy.lastSeenVisibility))
+            update["settings.privacy.lastSeenVisibility"] = privacy.lastSeenVisibility;
         } else if (field === "accessibility" && typeof body[field] === "object") {
           // Same fix as notifications above: dotted per-field paths so
           // toggling one accessibility setting (fontScale/highContrast/
@@ -211,6 +224,8 @@ import { redactParticipant } from "../lib/dmFormatting.ts";
 import { ChangePasswordSchema } from "../lib/validators.ts";
 import { syncUserToAssistantIndex } from "../lib/chatServiceClient.ts";
 import { evictFromServerRooms } from "../lib/roomAccess.ts";
+import { normalizeUsername, usernameError } from "../lib/usernameRules.ts";
+import { ensureUsername, suggestUsernames, isDuplicateUsernameError } from "../lib/username.ts";
 
 function computeCreatorLevel(followerCount: number): string {
   if (followerCount >= 10000) return "Top Creator";
@@ -407,6 +422,9 @@ export const getUser = async (c: Context) => {
     if (isInactiveAccount(user) && viewerId !== id) {
       return inactiveAccountResponse(c, user);
     }
+    // Your own profile is where you'd go to see or change your handle — an
+    // account from before handles existed gets one here.
+    if (viewerId === id && !user.username) await ensureUsername(user);
 
     const isFriend = !!viewer?.friends?.some((f) => f.toString() === id);
     const isFollower = !!followEdge;
@@ -447,7 +465,7 @@ export const listFriends = async (c: Context) => {
     // Only the friends array is read — not the viewer's whole document.
     const me = await User.findById(id).select("friends").populate({
       path: "friends",
-      select: "name profilePic lastSeen",
+      select: "name profilePic",
     });
     const friends = Array.isArray(me?.friends) ? (me.friends as any) : [];
     return c.json({ friends }, 200);
@@ -801,7 +819,7 @@ export const userServers = async (c: Context) => {
         .populate("owner", "name profilePic")
         .populate({
           path: "members.user",
-          select: "name profilePic lastSeen",
+          select: "name profilePic",
         })
         .sort({ updatedAt: -1 })
         .skip(skip)
@@ -952,7 +970,7 @@ export const getUserConversations = async (c: Context) => {
     const [participantDocs, lastMsgDocs, unreadRows] = await Promise.all([
       participantIds.length
         ? User.find({ _id: { $in: participantIds } }).select(
-            "name profilePic lastSeen settings.privacy.profileVisibility"
+            "name profilePic settings.privacy.profileVisibility"
           )
         : Promise.resolve([]),
       Promise.all(
@@ -1163,6 +1181,136 @@ export const updateProfile = async (c: Context) => {
     );
   } catch (error) {
     console.error("Error updating profile:", error);
+    return c.json({ error: "Internal server error" }, 500);
+  }
+};
+
+// ── Usernames (@handles) ─────────────────────────────────────────────────────
+// Rules live in lib/usernameRules.ts. Two self-made changes are allowed per
+// 14 days — enough to fix a typo, not enough to keep cycling handles to
+// dodge blocks or pass for someone else. The automatic handle given at
+// sign-up doesn't count.
+const USERNAME_CHANGE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+const USERNAME_CHANGES_PER_WINDOW = 2;
+
+/** GET /user/username/check?username= — live availability for the edit form. */
+export const checkUsername = async (c: Context) => {
+  const { id } = c.get("user");
+  const username = normalizeUsername(c.req.query("username"));
+  const reason = usernameError(username);
+  if (reason) return c.json({ username, available: false, code: "INVALID", reason }, 200);
+  try {
+    const holder = await User.findOne({ username }).select("_id").lean<{ _id: unknown } | null>();
+    if (!holder) return c.json({ username, available: true }, 200);
+    if (String(holder._id) === id) return c.json({ username, available: true, current: true }, 200);
+    return c.json(
+      {
+        username,
+        available: false,
+        code: "TAKEN",
+        reason: "That username is taken.",
+        suggestions: await suggestUsernames(username),
+      },
+      200,
+    );
+  } catch (error) {
+    console.error("Error checking username:", error);
+    return c.json({ error: "Couldn't check that username" }, 500);
+  }
+};
+
+/** PUT /user/username { username } — change your own handle. */
+export const changeUsername = async (c: Context) => {
+  const { id } = c.get("user");
+  let body: { username?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "Send the new username as JSON." }, 400);
+  }
+  const username = normalizeUsername(body?.username);
+  const reason = usernameError(username);
+  if (reason) return c.json({ error: reason, code: "INVALID" }, 400);
+
+  try {
+    const user = await User.findById(id).select("name username usernameChangedAt profilePic about");
+    if (!user) return c.json({ error: "User not found" }, 404);
+    if (user.username === username) return c.json({ username }, 200);
+
+    const now = Date.now();
+    const recent = (user.usernameChangedAt ?? [])
+      .map((d) => new Date(d).getTime())
+      .filter((t) => now - t < USERNAME_CHANGE_WINDOW_MS)
+      .sort((a, b) => a - b);
+    if (recent.length >= USERNAME_CHANGES_PER_WINDOW) {
+      const retryAt = new Date(recent[recent.length - USERNAME_CHANGES_PER_WINDOW] + USERNAME_CHANGE_WINDOW_MS);
+      const when = retryAt.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+      return c.json(
+        {
+          error: `You've already changed your username twice in the last 14 days. You can change it again on ${when}.`,
+          code: "COOLDOWN",
+          retryAt: retryAt.toISOString(),
+        },
+        429,
+      );
+    }
+
+    const taken = async () =>
+      c.json(
+        { error: "That username is taken.", code: "TAKEN", suggestions: await suggestUsernames(username) },
+        409,
+      );
+    if (await User.exists({ username, _id: { $ne: id } })) return taken();
+
+    try {
+      await User.updateOne(
+        { _id: id },
+        {
+          $set: { username },
+          // Keep only the last few — the cooldown never looks further back.
+          $push: { usernameChangedAt: { $each: [new Date(now)], $slice: -5 } },
+        },
+      );
+    } catch (err) {
+      if (isDuplicateUsernameError(err)) return taken(); // lost a race for it
+      throw err;
+    }
+
+    broadcastProfileChange({
+      _id: user._id,
+      name: user.name,
+      profilePic: user.profilePic,
+      // @ts-ignore - about field exists but not in the User type
+      about: user.about,
+      username,
+    });
+    await invalidateAfterUserUpdate(id);
+    syncUserToAssistantIndex(id);
+
+    const changesLeft = USERNAME_CHANGES_PER_WINDOW - recent.length - 1;
+    return c.json({ username, changesLeft }, 200);
+  } catch (error) {
+    console.error("Error changing username:", error);
+    return c.json({ error: "Couldn't change your username. Please try again." }, 500);
+  }
+};
+
+/**
+ * GET /user/by-username/:username — resolves a handle to an account id, for
+ * short profile links (/u/<handle>) and exact @handle lookups. Public, like
+ * /user-detail/:id; the profile it leads to applies its own visibility rules.
+ */
+export const getUserByUsername = async (c: Context) => {
+  const username = normalizeUsername(c.req.param("username"));
+  if (!/^[a-z0-9._]{1,30}$/.test(username)) return c.json({ error: "No user with that username" }, 404);
+  try {
+    const user = await User.findOne({ username, ...ACTIVE_ACCOUNT_FILTER })
+      .select("_id username")
+      .lean<{ _id: unknown; username: string } | null>();
+    if (!user) return c.json({ error: "No user with that username" }, 404);
+    return c.json({ userId: String(user._id), username: user.username }, 200);
+  } catch (error) {
+    console.error("Error resolving username:", error);
     return c.json({ error: "Internal server error" }, 500);
   }
 };
