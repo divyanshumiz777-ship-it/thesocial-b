@@ -58,6 +58,14 @@ export const CACHE_SKIP_PATH_PREFIXES: readonly string[] = [
   // for a handle someone just took would let the form promise it
   "/api/v1/status", // status feed/viewers change by the second (posts, views,
   // expiry) and are per-viewer; sockets announce changes and clients refetch
+  "/api/v1/dm/conv-status/", // the other side's delivered/read times: a chat
+  // opened within a minute of a read showed stale ticks (cached 60s by default)
+  "/api/v1/dm/mute-status/", // must reflect a mute toggled from the chat list
+  "/api/v1/chat-lock", // lock state changes on every lock/unlock/code change
+  "/api/v1/dm/groups", // group list hides locked groups (and lists ONLY them
+  // with a chat-lock token) — a cached copy would show the wrong set
+  "/api/v1/assistant/", // per-user answers, plus /status diagnostics that must
+  // reflect the live chat-service, not a cached probe
   "/api/v1/app-config", // feature switches read from env: flipping one on
   // Render must take effect on the restart, not after a Redis entry (which
   // survives restarts) expires

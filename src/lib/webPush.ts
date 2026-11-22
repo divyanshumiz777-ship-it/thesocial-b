@@ -24,6 +24,12 @@ export interface PushPayload {
   notificationId?: string;
   /** How long FCM may hold the push for an offline phone (default: weeks). */
   ttlSeconds?: number;
+  /**
+   * The chat a message push is about, so the app can report "delivered" when
+   * the push reaches a phone whose app is closed (grey double tick). Carried
+   * only in FCM's data part — never shown to the user.
+   */
+  deliveryAck?: { conversationId?: string; groupId?: string };
 }
 
 // Fire-and-forget from notificationController.createNotification — a push

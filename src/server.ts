@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { deliverPendingOnConnect } from "./lib/dmDelivery.ts";
 import { isSessionAccountActive } from "./lib/accountStatus.ts";
 import mongoose from "mongoose";
 import { serve } from "@hono/node-server";
@@ -797,6 +798,10 @@ async function startServer() {
       socket.join(connectedUserId);
       joinedRooms.add(connectedUserId);
       markOnline(connectedUserId);
+      // The app is connected, so everything sent to this user while they were
+      // away has reached the device: senders' ticks go to grey double ticks
+      // (throttled per user — see lib/dmDelivery.ts).
+      void deliverPendingOnConnect(io, connectedUserId);
 
       // Per-socket rate limiter
       const rateMap: Record<string, { last: number; count: number }> = {};

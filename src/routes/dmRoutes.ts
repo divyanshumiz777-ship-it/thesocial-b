@@ -21,6 +21,7 @@ import {
   getMutedUsers,
   markConversationRead,
   markConversationDelivered,
+  markConversationUnread,
   getConvStatus,
   getConversationFiles,
   getConversationMuteStatus,
@@ -66,6 +67,7 @@ dmRouter.put(
   authMiddleware,
   markConversationRead
 );
+dmRouter.put("/mark-unread/:conversationId", authMiddleware, markConversationUnread);
 dmRouter.put(
   "/mark-delivered/:conversationId",
   authMiddleware,

@@ -157,6 +157,64 @@ export function isChatServiceEnabled(): boolean {
   return Boolean(CHAT_URL) && Boolean(process.env.INTERNAL_SERVICE_TOKEN);
 }
 
+// ── Diagnostics ───────────────────────────────────────────────────────────────
+
+export type AssistantLinkState =
+  | "ok"
+  | "not_configured" // CHAT_SERVICE_URL or INTERNAL_SERVICE_TOKEN missing here
+  | "circuit_open" // recent calls kept failing; the gateway is pausing them
+  | "token_rejected" // chat-service refused our INTERNAL_SERVICE_TOKEN
+  | "timeout" // no answer in time (asleep and not waking, or hung)
+  | "unreachable" // DNS/connection failure — wrong URL or service down
+  | "error"; // chat-service answered with some other failure
+
+export interface AssistantStatus {
+  chatService: AssistantLinkState;
+  /** Groq, as seen by the chat-service: ok | not_configured | auth_failed | unreachable | error. */
+  llm: string | null;
+  /** First configured model Groq still offers (null: relying on the live fallback). */
+  model: string | null;
+  checkedAt: string;
+}
+
+/**
+ * Which link in gateway → chat-service → Groq is broken, in coarse states
+ * only (no URLs, tokens or error text), for GET /api/v1/assistant/status.
+ * The app shows one generic "couldn't reach the assistant" for all of these.
+ */
+export async function probeAssistant(): Promise<AssistantStatus> {
+  const checkedAt = new Date().toISOString();
+  if (!isChatServiceEnabled()) {
+    return { chatService: "not_configured", llm: null, model: null, checkedAt };
+  }
+  const result = await callInternalService<{ llm?: { state?: string; model?: string | null } }>(
+    CHAT_URL,
+    "/internal/v1/ping?deep=1",
+    // Long enough for a sleeping free-tier instance to boot once.
+    { method: "GET", timeoutMs: 90_000, retries: 0 },
+  );
+  if (result.ok) {
+    return {
+      chatService: "ok",
+      llm: result.data?.llm?.state ?? null,
+      model: result.data?.llm?.model ?? null,
+      checkedAt,
+    };
+  }
+  const err = (result.error ?? "").toLowerCase();
+  const chatService: AssistantLinkState =
+    err === "circuit open"
+      ? "circuit_open"
+      : result.status === 401 || result.status === 403
+        ? "token_rejected"
+        : result.status === 0 && /abort|timeout/.test(err)
+          ? "timeout"
+          : result.status === 0
+            ? "unreachable"
+            : "error";
+  return { chatService, llm: null, model: null, checkedAt };
+}
+
 // ── Typed forwarding helpers ──────────────────────────────────────────────────
 
 export async function forwardChat(

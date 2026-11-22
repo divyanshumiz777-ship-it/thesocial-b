@@ -105,6 +105,13 @@ export const createNotification = async (data: {
       notificationId: notification._id.toString(),
       // A ring that arrives after the call is over is just confusing.
       ...(data.type === "incoming_call" ? { ttlSeconds: 60 } : {}),
+      // Message pushes say which chat they're for, so a phone with the app
+      // closed can still report "delivered" (lib/dmDelivery.ts).
+      ...(data.type === "dm_message" && typeof data.metadata?.conversationId === "string"
+        ? { deliveryAck: { conversationId: data.metadata.conversationId } }
+        : data.type === "group_message" && typeof data.metadata?.groupId === "string"
+          ? { deliveryAck: { groupId: data.metadata.groupId } }
+          : {}),
     };
     void sendPushToUser(data.recipient, pushPayload);
     void sendFcmToUser(data.recipient, pushPayload);

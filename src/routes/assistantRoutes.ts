@@ -7,9 +7,14 @@ import {
   handleGetConversations,
   handleGetConversation,
   handleReportAiContent,
+  handleAssistantStatus,
 } from "../controllers/assistantController.ts";
 
 export const assistantRouter = new Hono();
+
+// Public diagnostics, registered BEFORE the auth middleware (Hono runs
+// handlers in registration order, and this one responds without next()).
+assistantRouter.get("/status", handleAssistantStatus);
 
 assistantRouter.use(authMiddleware);
 

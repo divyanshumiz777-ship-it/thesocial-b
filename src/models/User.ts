@@ -15,6 +15,15 @@ interface IUser extends Document {
   // this account from the phone sign-in screen. Unique across accounts.
   phoneNumber?: string;
   phoneVerifiedAt?: Date;
+  // Chat lock: chats listed here are left out of the chat lists (and their
+  // push previews) until the secret code is typed into the Chats search bar.
+  // codeHash is argon2 and never selected by default.
+  chatLock?: {
+    codeHash?: string;
+    codeSetAt?: Date;
+    conversations?: Types.ObjectId[];
+    groups?: Types.ObjectId[];
+  };
   website?: string;
   location?: string;
   bannerUrl?: string;
@@ -149,6 +158,12 @@ const UserSchema = new Schema<IUser>({
   usernameChangedAt: { type: [Date], default: undefined },
   phoneNumber: { type: String, trim: true, unique: true, sparse: true },
   phoneVerifiedAt: { type: Date },
+  chatLock: {
+    codeHash: { type: String, select: false },
+    codeSetAt: { type: Date },
+    conversations: { type: [{ type: Schema.Types.ObjectId, ref: "Conversation" }], default: undefined },
+    groups: { type: [{ type: Schema.Types.ObjectId, ref: "Group" }], default: undefined },
+  },
   website: { type: String, trim: true, default: "", maxlength: 200 },
   location: { type: String, trim: true, default: "", maxlength: 100 },
   bannerUrl: { type: String, default: "" },

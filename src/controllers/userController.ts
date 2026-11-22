@@ -920,7 +920,11 @@ export const getUserConversations = async (c: Context) => {
     // simply never looked up. Read statuses stay hydrated on purpose: the
     // lastReadAt default (Date.now) must keep applying to legacy rows that
     // lack it, exactly as before.
-    const [conversations, readStatuses] = await Promise.all([
+    // Chat lock + per-chat mute ride along in round trip 1 (parallel, no
+    // extra latency): locked chats are left out of this list — or, with a
+    // valid chat-lock token and ?locked=1, they are the ONLY ones listed.
+    const { loadChatLock, listScope } = await import("../lib/chatLock.ts");
+    const [conversations, readStatuses, lock, viewerSettings] = await Promise.all([
       Conversation.find({
         participants: { $in: [id] },
         $or: [{ hiddenFor: { $exists: false } }, { hiddenFor: { $nin: [id] } }],
@@ -947,15 +951,33 @@ export const getUserConversations = async (c: Context) => {
             updatedAt: Date;
           }[]
         >(),
-      ConversationReadStatus.find({ user: id }).select("conversation lastReadAt"),
+      ConversationReadStatus.find({ user: id }).select("conversation lastReadAt markedUnread"),
+      loadChatLock(id),
+      User.findById(id).select("settings.mutedConversations").lean<{
+        settings?: { mutedConversations?: mongoose.Types.ObjectId[] };
+      }>(),
     ]);
+
+    const scope = listScope(c, id, lock);
+    if (scope === null) {
+      return c.json({ error: "Enter your secret code again.", code: "LOCK_TOKEN_REQUIRED" }, 403);
+    }
+    const visibleConversations = conversations.filter(
+      (conv) => lock.conversations.has(conv._id.toString()) === (scope === "locked")
+    );
+    const markedUnreadConvs = new Set(
+      readStatuses.filter((rs) => rs.markedUnread).map((rs) => rs.conversation.toString())
+    );
+    const mutedConvs = new Set(
+      (viewerSettings?.settings?.mutedConversations ?? []).map((m) => m.toString())
+    );
 
     const lastReadByConv = new Map<string, Date>(
       readStatuses.map((rs) => [rs.conversation.toString(), rs.lastReadAt])
     );
     const viewerObjectId = new mongoose.Types.ObjectId(id);
 
-    const plans = conversations.map((conv) => {
+    const plans = visibleConversations.map((conv) => {
       // Per-user "delete conversation" hides everything before this cutoff.
       const deletedAt = conv.deletedAt?.[id.toString()];
       const lastReadAt = lastReadByConv.get(conv._id.toString());
@@ -972,7 +994,7 @@ export const getUserConversations = async (c: Context) => {
     // a last message they sent resolves to. Fetched as full (hydrated)
     // documents with the same defaults the old populate applied.
     const participantIds = [
-      ...new Set(conversations.flatMap((conv) => conv.participants.map(String))),
+      ...new Set(visibleConversations.flatMap((conv) => conv.participants.map(String))),
     ];
 
     // Round trip 2: participants, each conversation's latest visible message,
@@ -1089,6 +1111,11 @@ export const getUserConversations = async (c: Context) => {
         participants: redactedParticipants,
         lastMessage,
         unreadCount: unreadByConv.get(conv._id.toString()) ?? 0,
+        // "Mark as unread" from the list (doesn't change unreadCount or the
+        // other person's read ticks).
+        markedUnread: markedUnreadConvs.has(conv._id.toString()),
+        muted: mutedConvs.has(conv._id.toString()),
+        locked: scope === "locked",
         createdAt: conv.createdAt,
         updatedAt: conv.updatedAt,
         lastActivityAt: lastMessage?.createdAt ?? conv.updatedAt,

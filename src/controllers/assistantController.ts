@@ -14,6 +14,8 @@ import {
   forwardGetConversations,
   forwardGetConversation,
   forwardGetCapabilities,
+  probeAssistant,
+  type AssistantStatus,
 } from "../lib/chatServiceClient.ts";
 import logger from "../lib/logger.ts";
 import AiContentReport, { AI_REPORT_REASONS, AI_REPORT_SURFACES } from "../models/AiContentReport.ts";
@@ -47,6 +49,24 @@ function sanitizeHistory(raw: unknown): Array<{ role: "user" | "assistant"; cont
     )
     .slice(-MAX_HISTORY_TURNS)
     .map((t) => ({ role: t.role, content: t.content.slice(0, MAX_HISTORY_CHARS) }));
+}
+
+// ── GET /api/v1/assistant/status (public) ─────────────────────────────────────
+// Which link in app → gateway → chat-service → Groq is broken, as coarse
+// states (see probeAssistant). Public so it can be checked without an
+// account; cached for a minute and shared across callers so it can't be used
+// to hammer the chat-service or Groq.
+
+const STATUS_TTL_MS = 60_000;
+let statusCache: { at: number; value: Promise<AssistantStatus> } | null = null;
+
+export async function handleAssistantStatus(c: Context) {
+  if (!statusCache || Date.now() - statusCache.at > STATUS_TTL_MS) {
+    statusCache = { at: Date.now(), value: probeAssistant() };
+  }
+  const status = await statusCache.value;
+  const healthy = status.chatService === "ok" && (status.llm === "ok" || status.llm === null);
+  return c.json(status, healthy ? 200 : 503);
 }
 
 // ── POST /api/v1/assistant/chat ───────────────────────────────────────────────

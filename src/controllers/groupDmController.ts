@@ -1,4 +1,6 @@
 ﻿import { Context, Hono } from "hono";
+import { markGroupDeliveredToOnline } from "../lib/dmDelivery.ts";
+import { loadChatLock, listScope, LOCKED_CHAT_NOTIFICATION } from "../lib/chatLock.ts";
 import { getPublicWebUrl } from "../lib/corsOrigins.ts";
 import { clampInt } from "../lib/safeRegex.ts";
 import { getIoInstance } from "../config/socket.ts";
@@ -884,13 +886,24 @@ export const getUserGroups = async (c: Context) => {
 
     const userObjectId = new mongoose.Types.ObjectId(userId as string);
 
-    const groups = await Group.find({
-      participants: userObjectId,
-      isGroupDM: true,
-    })
-      .populate("participants", "name profilePic")
-      .populate("owner", "name profilePic")
-      .sort({ updatedAt: -1 });
+    const [allGroups, lock] = await Promise.all([
+      Group.find({
+        participants: userObjectId,
+        isGroupDM: true,
+      })
+        .populate("participants", "name profilePic")
+        .populate("owner", "name profilePic")
+        .sort({ updatedAt: -1 }),
+      loadChatLock(String(userId)),
+    ]);
+
+    // Locked groups are left out — or, with a chat-lock token and ?locked=1,
+    // they're the only ones listed (see lib/chatLock.ts).
+    const scope = listScope(c, String(userId), lock);
+    if (scope === null) {
+      return c.json({ error: "Enter your secret code again.", code: "LOCK_TOKEN_REQUIRED" }, 403);
+    }
+    const groups = allGroups.filter((g) => lock.groups.has(g._id.toString()) === (scope === "locked"));
 
     return c.json({ success: true, groups });
   } catch (error) {
@@ -1188,6 +1201,13 @@ export const sendMessage = async (c: Context) => {
       groupId,
       message: message.toObject(),
     });
+    // Grey double tick right away for members whose app is connected.
+    void markGroupDeliveredToOnline(io, {
+      groupId,
+      messageId: message._id,
+      senderId: userId,
+      memberIds: group.participants.map((p: any) => p.toString()),
+    });
 
     // Same gap as 1:1 DMs (see dmController.ts's createDm) — group messages
     // only ever reached an open, connected socket; a backgrounded/closed app
@@ -1220,20 +1240,26 @@ export const sendMessage = async (c: Context) => {
           .filter((id: string) => id !== userId);
         const recipients = await User.find({
           _id: { $in: recipientIds },
-        }).select("settings.notifications.level");
+        }).select("settings.notifications.level chatLock.groups");
         await Promise.all(
           recipients.map(async (recipient) => {
             const level =
               (recipient as any).settings?.notifications?.level || "all";
             if (level === "none") return;
+            // A group this member locked: no group name, sender or preview.
+            const locked = ((recipient as any).chatLock?.groups ?? []).some(
+              (g: any) => g?.toString() === groupId
+            );
             const notification = await createNotification({
               recipient: recipient._id.toString(),
               sender: userId,
               type: "group_message",
-              title: `${senderName} in ${group.name}`,
-              message: snippet,
-              metadata: { groupId, messageId: message._id.toString() },
-              actionUrl: `${getPublicWebUrl()}/community/me?group=${groupId}`,
+              title: locked ? LOCKED_CHAT_NOTIFICATION.title : `${senderName} in ${group.name}`,
+              message: locked ? LOCKED_CHAT_NOTIFICATION.message : snippet,
+              metadata: locked ? { lockedChat: true, groupId } : { groupId, messageId: message._id.toString() },
+              actionUrl: locked
+                ? `${getPublicWebUrl()}/community/me`
+                : `${getPublicWebUrl()}/community/me?group=${groupId}`,
             });
             if (notification)
               sendNotificationViaSocket(io, recipient._id.toString(), notification);

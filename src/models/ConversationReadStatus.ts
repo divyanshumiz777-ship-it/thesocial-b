@@ -8,6 +8,10 @@ export interface IConversationReadStatus {
   lastReadAt: Date;
   lastDeliveredMessage?: Types.ObjectId;
   lastDeliveredAt?: Date;
+  // "Mark as unread" from the chat list: shows an unread marker without
+  // touching lastReadAt, so the sender's read ticks never go back. Cleared
+  // when the chat is read again.
+  markedUnread?: boolean;
 }
 
 const ConversationReadStatusSchema = new Schema<IConversationReadStatus>(
@@ -22,6 +26,7 @@ const ConversationReadStatusSchema = new Schema<IConversationReadStatus>(
     lastReadAt: { type: Date, default: Date.now },
     lastDeliveredMessage: { type: Schema.Types.ObjectId, ref: "Message" },
     lastDeliveredAt: { type: Date },
+    markedUnread: { type: Boolean },
   },
   { timestamps: true }
 );

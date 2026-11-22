@@ -17,6 +17,8 @@ import { isAcceptableClientAttachment } from "../lib/cloudinary.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
 import { isValidChatTheme } from "../constants/chatThemes.ts";
 import { createNotification, sendNotificationViaSocket } from "./notificationController.ts";
+import { markDmDeliveredIfOnline, recordDmDelivered, NOTHING_READ } from "../lib/dmDelivery.ts";
+import { LOCKED_CHAT_NOTIFICATION } from "../lib/chatLock.ts";
 
 /**
  * Emits a lightweight conversation-list update to each participant's personal
@@ -307,6 +309,13 @@ export const createDm = async (c: Context) => {
         messageId: newMessage._id.toString(),
         lastMessage: populatedMessage,
       });
+      // Grey double tick right away when the recipient's app is connected.
+      void markDmDeliveredIfOnline(io, {
+        conversationId: conversation._id.toString(),
+        recipientId: receiverId.toString(),
+        senderId: senderId.toString(),
+        messageId: newMessage._id,
+      });
     }
 
     // Every OTHER notification type in this app (calls, mentions, group-add,
@@ -353,14 +362,23 @@ export const createDm = async (c: Context) => {
         : hasAttachments
           ? "📎 Sent an attachment"
           : "";
+      // A chat the recipient locked: no sender, preview or link to it (the
+      // notification would otherwise reveal the hidden chat).
+      const locked = (receiver.chatLock?.conversations ?? []).some(
+        (id) => id?.toString() === conversation._id.toString()
+      );
       void createNotification({
         recipient: receiverId,
         sender: senderId,
         type: "dm_message",
-        title: senderName,
-        message: snippet,
-        metadata: { conversationId: conversation._id.toString(), messageId: newMessage._id.toString() },
-        actionUrl: `${getPublicWebUrl()}/community/me?conversation=${conversation._id.toString()}`,
+        title: locked ? LOCKED_CHAT_NOTIFICATION.title : senderName,
+        message: locked ? LOCKED_CHAT_NOTIFICATION.message : snippet,
+        metadata: locked
+          ? { lockedChat: true, conversationId: conversation._id.toString() }
+          : { conversationId: conversation._id.toString(), messageId: newMessage._id.toString() },
+        actionUrl: locked
+          ? `${getPublicWebUrl()}/community/me`
+          : `${getPublicWebUrl()}/community/me?conversation=${conversation._id.toString()}`,
       }).then((notification) => {
         if (notification && io) sendNotificationViaSocket(io, receiverId, notification);
       });
@@ -948,12 +966,18 @@ export const getHiddenConversations = async (c: Context) => {
       .sort({ updatedAt: -1 })
       .lean()) as any[];
 
-    const formatted = conversations.map((conv) => ({
-      _id: conv._id,
-      participants: conv.participants,
-      createdAt: conv.createdAt,
-      updatedAt: conv.updatedAt,
-    }));
+    // A chat that is both hidden and locked stays out of this list too —
+    // showing it here would reveal the locked chat.
+    const { loadChatLock } = await import("../lib/chatLock.ts");
+    const lock = await loadChatLock(userId);
+    const formatted = conversations
+      .filter((conv) => !lock.conversations.has(String(conv._id)))
+      .map((conv) => ({
+        _id: conv._id,
+        participants: conv.participants,
+        createdAt: conv.createdAt,
+        updatedAt: conv.updatedAt,
+      }));
 
     return c.json({ conversations: formatted }, 200);
   } catch (error) {
@@ -1547,16 +1571,16 @@ export const markConversationRead = async (c: Context) => {
       );
     }
 
+    const now = new Date();
+    // Reading also means delivered, and clears a "Mark as unread".
     await ConversationReadStatus.findOneAndUpdate(
       { user: userId, conversation: conversationId },
       {
-        lastReadMessage: latestMessage?._id,
-        lastReadAt: new Date(),
+        $set: { lastReadMessage: latestMessage?._id, lastReadAt: now, markedUnread: false },
+        $max: { lastDeliveredAt: now },
       },
       { upsert: true, new: true }
     );
-
-    const now = new Date();
 
     if (io) {
       // Sync read state across this user's devices (the personal room).
@@ -1581,6 +1605,34 @@ export const markConversationRead = async (c: Context) => {
   } catch (error) {
     console.error("Error marking conversation as read:", error);
     return c.json({ error: "Failed to mark conversation as read" }, 500);
+  }
+};
+
+/**
+ * "Mark as unread" from the chat list. Only sets a marker for the caller's own
+ * list: lastReadAt is left alone, so the other person's read (green) ticks
+ * never go back. Opening the chat or "Mark as read" clears it.
+ */
+export const markConversationUnread = async (c: Context) => {
+  const { conversationId } = c.req.param();
+  const userId = c.get("user").id;
+  const io = c.get("io") as Server | undefined;
+  if (!mongoose.Types.ObjectId.isValid(conversationId))
+    return c.json({ error: "Invalid ID format" }, 400);
+  try {
+    const isParticipant = await Conversation.exists({ _id: conversationId, participants: userId });
+    if (!isParticipant) return c.json({ error: "Conversation not found" }, 404);
+    await ConversationReadStatus.updateOne(
+      { user: userId, conversation: conversationId },
+      { $set: { markedUnread: true }, $setOnInsert: { lastReadAt: NOTHING_READ } },
+      { upsert: true, setDefaultsOnInsert: false }
+    );
+    // The user's other devices update their list too.
+    io?.to(userId.toString()).emit("conversation:unread", { conversationId });
+    return c.json({ conversationId, markedUnread: true }, 200);
+  } catch (error) {
+    console.error("Error marking conversation as unread:", error);
+    return c.json({ error: "Failed to mark as unread" }, 500);
   }
 };
 
@@ -1612,11 +1664,11 @@ export const markConversationDelivered = async (c: Context) => {
       return c.json({ error: "Not a participant" }, 403);
 
     const now = new Date();
-    await ConversationReadStatus.findOneAndUpdate(
-      { user: userId, conversation: conversationId },
-      { lastDeliveredMessage: latestMessage?._id, lastDeliveredAt: now },
-      { upsert: true, new: true }
-    );
+    // recordDmDelivered: a brand-new row must not get the schema's default
+    // lastReadAt = now, which would show the chat as READ (the app now calls
+    // this on its own — from a push received while closed — not only
+    // together with mark-read).
+    await recordDmDelivered(userId, conversationId, now, latestMessage?._id);
 
     if (io) {
       const otherIds = conversation.participants?.filter(

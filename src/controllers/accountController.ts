@@ -52,7 +52,7 @@ import { purgeRecommendationHistory } from "../lib/recommendationCleanup.ts";
 // repeated 401s on an authenticated route as a dead session and signs out.
 type ConfirmFailure = { status: 400 | 403; message: string; code: string };
 
-async function confirmIdentity(
+export async function confirmIdentity(
   user: InstanceType<typeof User>,
   body: AccountActionSchema,
 ): Promise<ConfirmFailure | null> {
@@ -103,7 +103,7 @@ async function confirmIdentity(
   return null;
 }
 
-async function loadForConfirmation(userId: string) {
+export async function loadForConfirmation(userId: string) {
   // "+"-prefixed fields only — mixing with an unprefixed name would turn this
   // into an inclusion projection and drop every other field (see loginUser).
   return User.findById(userId).select(

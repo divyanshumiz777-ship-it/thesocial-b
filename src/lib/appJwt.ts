@@ -60,3 +60,36 @@ export function verifyTwoFactorChallenge(token: string): string | null {
     return null;
   }
 }
+
+// ── Chat-lock access ────────────────────────────────────────────────────────
+// Issued by POST /chat-lock/open when the secret code is typed into the Chats
+// search bar; lists and unlocks the hidden chats for a few minutes without
+// re-sending the code. `v` is the code's version (codeSetAt), so changing or
+// resetting the code invalidates every token issued for the old one. Like the
+// 2FA challenge, the purpose tag keeps it from ever working as a session.
+const CHAT_LOCK_PURPOSE = "chat-lock";
+const CHAT_LOCK_TTL = "10m";
+
+export function signChatLockToken(userId: string, version: number): string {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) throw new Error("JWT_SECRET is not set");
+  return jwt.sign({ purpose: CHAT_LOCK_PURPOSE, id: userId, v: version }, secret, {
+    expiresIn: CHAT_LOCK_TTL,
+  });
+}
+
+/** The user id and code version the token was issued for, or null if invalid/expired. */
+export function verifyChatLockToken(token: string | undefined | null): { id: string; v: number } | null {
+  const secret = process.env.JWT_SECRET;
+  if (!secret || !token) return null;
+  try {
+    const payload = jwt.verify(token, secret, { algorithms: ["HS256"] });
+    if (typeof payload === "string") return null;
+    if (payload.purpose !== CHAT_LOCK_PURPOSE || typeof payload.id !== "string" || typeof payload.v !== "number") {
+      return null;
+    }
+    return { id: payload.id, v: payload.v };
+  } catch {
+    return null;
+  }
+}

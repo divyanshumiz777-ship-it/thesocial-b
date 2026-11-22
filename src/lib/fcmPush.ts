@@ -199,6 +199,10 @@ export async function sendFcmToUser(userId: string, payload: PushPayload): Promi
                 data: {
                   ...(payload.actionUrl ? { actionUrl: payload.actionUrl } : {}),
                   ...(payload.notificationId ? { notificationId: payload.notificationId } : {}),
+                  ...(payload.deliveryAck?.conversationId
+                    ? { ackConversationId: payload.deliveryAck.conversationId }
+                    : {}),
+                  ...(payload.deliveryAck?.groupId ? { ackGroupId: payload.deliveryAck.groupId } : {}),
                 },
                 android: {
                   priority: "high" as const,
