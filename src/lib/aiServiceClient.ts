@@ -110,6 +110,15 @@ function isBreakerOpen(target: string): boolean {
   return getBreaker(target).openUntil > Date.now();
 }
 
+/** Retry-After (seconds or an HTTP date) as milliseconds, capped at 30s; null if absent/invalid. */
+export function parseRetryAfter(value: string | null): number | null {
+  if (!value) return null;
+  const seconds = Number(value);
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return Math.min(ms, 30_000);
+}
+
 /**
  * Low-level transport: call an internal AI service with timeout, breaker, and
  * gateway identity headers. Never throws — returns a normalized result so a
@@ -160,6 +169,7 @@ export async function callInternalService<T = unknown>(
     error: "request not attempted",
   };
 
+  let retryAfterMs: number | null = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     const attemptBudget = Math.min(timeoutMs, remainingMs());
     if (attemptBudget <= 0) break;
@@ -199,13 +209,28 @@ export async function callInternalService<T = unknown>(
       };
 
       logger.warn(
-        { method, baseUrl, path, status: response.status, body: data, attempt },
+        {
+          method,
+          baseUrl,
+          path,
+          status: response.status,
+          body: data,
+          attempt,
+          // Render's edge says why it held/refused the request (e.g. a
+          // sleeping free-tier instance) — the body is empty in that case.
+          renderRouting: response.headers.get("x-render-routing") ?? undefined,
+          retryAfter: response.headers.get("retry-after") ?? undefined,
+        },
         "ai service call returned non-2xx"
       );
 
-      if (![502, 503, 504].includes(response.status) || attempt === retries) {
+      // 429 joins the transient set: the chat-service itself never sends it,
+      // it's Render's edge turning a request away while the free-tier
+      // instance wakes ("couldn't reach the assistant" in production).
+      if (![429, 502, 503, 504].includes(response.status) || attempt === retries) {
         break;
       }
+      retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : "unknown error";
       lastResult = { ok: false, status: 0, data: null, error: message };
@@ -215,7 +240,9 @@ export async function callInternalService<T = unknown>(
       clearTimeout(timer);
     }
 
-    const delay = retryDelayMs * (attempt + 1);
+    // Honour the edge's Retry-After when it sends one (capped), else back off.
+    const delay = Math.max(retryDelayMs * (attempt + 1), retryAfterMs ?? 0);
+    retryAfterMs = null;
     // Not worth sleeping into a retry that would have (almost) no time left.
     if (remainingMs() <= delay + 1_000) break;
     await new Promise((resolve) => setTimeout(resolve, delay));
