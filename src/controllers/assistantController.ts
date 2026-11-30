@@ -15,6 +15,7 @@ import {
   forwardGetConversation,
   forwardGetCapabilities,
   probeAssistant,
+  ensureChatServiceAwake,
   type AssistantStatus,
 } from "../lib/chatServiceClient.ts";
 import logger from "../lib/logger.ts";
@@ -67,6 +68,16 @@ export async function handleAssistantStatus(c: Context) {
   const status = await statusCache.value;
   const healthy = status.chatService === "ok" && (status.llm === "ok" || status.llm === null);
   return c.json(status, healthy ? 200 : 503);
+}
+
+// ── POST /api/v1/assistant/warm ───────────────────────────────────────────────
+// Sent by the web panel and the app's assistant screen when they OPEN, so a
+// chat-service asleep on Render's free tier starts waking while the person is
+// still typing (see ensureChatServiceAwake). Returns at once.
+export async function handleWarm(c: Context) {
+  if (!getUser(c)) return c.json({ error: "Unauthorized" }, 401);
+  if (isChatServiceEnabled()) void ensureChatServiceAwake();
+  return c.json({ ok: true }, 202);
 }
 
 // ── POST /api/v1/assistant/chat ───────────────────────────────────────────────

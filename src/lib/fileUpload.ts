@@ -21,14 +21,26 @@ export const ALLOWED_MIME_TYPES = {
   // Chrome/Firefox (reported as "audio/webm;codecs=opus" — see
   // normalizeMimeType below, which strips the codec parameter before this
   // list is checked).
-  audio: ["audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4", "audio/webm"],
+  // audio/aac and audio/x-m4a: what Android's file picker reports for
+  // voice-recorder and music files sent as documents from the app.
+  audio: ["audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4", "audio/webm", "audio/aac", "audio/x-m4a"],
+  // Stored as Cloudinary "raw" files and only ever offered for download.
   document: [
     "application/pdf",
     "application/msword",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/rtf",
     "text/plain",
+    "text/csv",
+    "application/zip",
+    "application/x-zip-compressed",
   ],
 };
 
@@ -124,10 +136,33 @@ export function validateFile(file: File): {
   return { valid: true, type: fileType };
 }
 
+/**
+ * The display name stored with an attachment (it's only ever shown as text —
+ * the file itself lives at its Cloudinary URL).
+ *
+ * React Native's FormData percent-encodes every multipart file name
+ * ("Quarterly%20Report.pdf"), so that's decoded first. Readable names are kept
+ * (spaces, accents, any script) — the old [a-zA-Z0-9._-] allow-list turned
+ * "Quarterly Report.pdf" into "Quarterly_20Report.pdf". Path parts, control
+ * characters and characters that are unsafe in file names are still removed.
+ */
 export function sanitizeFilename(filename: string): string {
-  const baseName = filename.split(/[/\\]/).pop() || "file";
-
-  return baseName.replace(/[^a-zA-Z0-9._-]/g, "_");
+  let name = String(filename ?? "");
+  if (/%[0-9a-f]{2}/i.test(name)) {
+    try {
+      name = decodeURIComponent(name);
+    } catch {
+      /* not valid percent-encoding: keep as-is */
+    }
+  }
+  const baseName = name.split(/[/\\]/).pop() || "file";
+  const cleaned = baseName
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 150);
+  return cleaned || "file";
 }
 
 // Cloudinary's `resource_type: "auto"` detects PDFs/docs as `image` (it

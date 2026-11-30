@@ -8,6 +8,7 @@ import {
   handleGetConversation,
   handleReportAiContent,
   handleAssistantStatus,
+  handleWarm,
 } from "../controllers/assistantController.ts";
 
 export const assistantRouter = new Hono();
@@ -18,6 +19,7 @@ assistantRouter.get("/status", handleAssistantStatus);
 
 assistantRouter.use(authMiddleware);
 
+assistantRouter.post("/warm", handleWarm);
 assistantRouter.post("/chat", handleChat);
 assistantRouter.post("/search", handleSearch);
 assistantRouter.get("/capabilities", handleGetCapabilities);

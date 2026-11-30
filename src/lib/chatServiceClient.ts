@@ -71,6 +71,80 @@ const USER_FACING_BUDGET = {
   deadlineMs: USER_FACING_DEADLINE_MS,
 } as const;
 
+// ── Waking a sleeping chat-service ────────────────────────────────────────────
+// Render's free tier stops the chat-service after ~15 idle minutes, and while
+// it boots (30-60s+) Render has answered in three different ways: a fast 502,
+// holding the request, or dropping the connection after ~31s — and the odd
+// other status. The retry budget above copes with some of those, but a status
+// it doesn't retry (or the breaker) still failed the first question after a
+// quiet spell: "works, then later the same error again".
+//
+// So before any call a person is waiting on, if the service hasn't been seen
+// healthy recently, poll its public /health until it answers 200, THEN make
+// the real call — every boot behaviour becomes the same short wait. Single-
+// flight: concurrent requests share one wake-up. Clients also call
+// POST /assistant/warm when the assistant opens, so the wait usually happens
+// while the person is still typing.
+const HEALTHY_FRESH_MS = 4 * 60_000;
+const WAKE_POLL_MS = 3_000;
+const WAKE_ATTEMPT_TIMEOUT_MS = 40_000;
+const WAKE_MAX_MS = 110_000;
+let lastHealthyAt = 0;
+let waking: Promise<boolean> | null = null;
+
+export function markChatServiceHealthy(): void {
+  lastHealthyAt = Date.now();
+}
+
+/** Resolves once the chat-service answers /health (or after maxWaitMs); returns ms waited. */
+export async function ensureChatServiceAwake(maxWaitMs = WAKE_MAX_MS): Promise<number> {
+  if (!CHAT_URL || Date.now() - lastHealthyAt < HEALTHY_FRESH_MS) return 0;
+  const startedAt = Date.now();
+  if (!waking) {
+    waking = (async () => {
+      const deadline = Date.now() + maxWaitMs;
+      while (Date.now() < deadline) {
+        try {
+          const res = await fetch(`${CHAT_URL}/health`, {
+            signal: AbortSignal.timeout(Math.max(1_000, Math.min(WAKE_ATTEMPT_TIMEOUT_MS, deadline - Date.now()))),
+          });
+          if (res.ok) {
+            markChatServiceHealthy();
+            return true;
+          }
+        } catch {
+          /* asleep, booting, or the connection was dropped — try again */
+        }
+        await new Promise((resolve) => setTimeout(resolve, WAKE_POLL_MS));
+      }
+      return false;
+    })().finally(() => {
+      waking = null;
+    });
+  }
+  await waking;
+  return Date.now() - startedAt;
+}
+
+/**
+ * callInternalService for a call someone is waiting on: wakes the service
+ * first, and shrinks the call's deadline by however long that took, so the
+ * whole thing stays inside the clients' 165s.
+ */
+async function callUserFacing<T>(
+  baseUrl: string,
+  path: string,
+  options: Parameters<typeof callInternalService>[2] = {},
+): Promise<Awaited<ReturnType<typeof callInternalService<T>>>> {
+  const waited = await ensureChatServiceAwake();
+  const result = await callInternalService<T>(baseUrl, path, {
+    ...options,
+    deadlineMs: Math.max(30_000, (options.deadlineMs ?? USER_FACING_DEADLINE_MS) - waited),
+  });
+  if (result.ok) markChatServiceHealthy();
+  return result;
+}
+
 /** For fire-and-forget calls nobody waits on. */
 const BACKGROUND_BUDGET = {
   timeoutMs: REQUEST_TIMEOUT_MS,
@@ -174,6 +248,10 @@ export interface AssistantStatus {
   llm: string | null;
   /** First configured model Groq still offers (null: relying on the live fallback). */
   model: string | null;
+  /** HTTP status the chat-service answered with when it wasn't ok (0 = no answer). */
+  upstreamStatus?: number;
+  /** It was asleep: how long waking it took before this answer. */
+  wokeAfterMs?: number;
   checkedAt: string;
 }
 
@@ -187,17 +265,32 @@ export async function probeAssistant(): Promise<AssistantStatus> {
   if (!isChatServiceEnabled()) {
     return { chatService: "not_configured", llm: null, model: null, checkedAt };
   }
-  const result = await callInternalService<{ llm?: { state?: string; model?: string | null } }>(
-    CHAT_URL,
-    "/internal/v1/ping?deep=1",
-    // Long enough for a sleeping free-tier instance to boot once.
-    { method: "GET", timeoutMs: 90_000, retries: 0 },
-  );
+  const ping = () =>
+    callInternalService<{ llm?: { state?: string; model?: string | null } }>(
+      CHAT_URL,
+      "/internal/v1/ping?deep=1",
+      // Long enough for a sleeping free-tier instance to boot once.
+      { method: "GET", timeoutMs: 90_000, retries: 0 },
+    );
+  let result = await ping();
+  // Asleep (any failure other than a rejected token): wake it the same way
+  // user-facing calls do, then ask once more — so this reports the real state
+  // of an awake service, plus how long waking took.
+  let wokeAfterMs: number | undefined;
+  if (!result.ok && result.status !== 401 && result.status !== 403 && result.error !== "circuit open") {
+    const waited = await ensureChatServiceAwake(80_000);
+    if (waited > 0) {
+      wokeAfterMs = waited;
+      result = await ping();
+    }
+  }
   if (result.ok) {
+    markChatServiceHealthy();
     return {
       chatService: "ok",
       llm: result.data?.llm?.state ?? null,
       model: result.data?.llm?.model ?? null,
+      ...(wokeAfterMs !== undefined ? { wokeAfterMs } : {}),
       checkedAt,
     };
   }
@@ -212,7 +305,7 @@ export async function probeAssistant(): Promise<AssistantStatus> {
           : result.status === 0
             ? "unreachable"
             : "error";
-  return { chatService, llm: null, model: null, checkedAt };
+  return { chatService, llm: null, model: null, upstreamStatus: result.status, checkedAt };
 }
 
 // ── Typed forwarding helpers ──────────────────────────────────────────────────
@@ -225,7 +318,7 @@ export async function forwardChat(
     history?: Array<{ role: "user" | "assistant"; content: string }>;
   }
 ): Promise<ChatResponse | null> {
-  const result = await callInternalService<ChatResponse>(
+  const result = await callUserFacing<ChatResponse>(
     CHAT_URL,
     "/internal/v1/chat",
     {
@@ -242,7 +335,7 @@ export async function forwardSearch(
   userId: string,
   body: { query: string; types?: string[]; limit?: number; offset?: number }
 ): Promise<SearchResponse | null> {
-  const result = await callInternalService<SearchResponse>(
+  const result = await callUserFacing<SearchResponse>(
     CHAT_URL,
     "/internal/v1/search",
     {
@@ -258,7 +351,7 @@ export async function forwardSearch(
 export async function forwardGetConversations(
   userId: string
 ): Promise<ConversationsResponse | null> {
-  const result = await callInternalService<ConversationsResponse>(
+  const result = await callUserFacing<ConversationsResponse>(
     CHAT_URL,
     "/internal/v1/conversations",
     { method: "GET", userId, ...USER_FACING_BUDGET }
@@ -270,7 +363,7 @@ export async function forwardGetConversation(
   userId: string,
   conversationId: string
 ): Promise<ConversationResponse | null> {
-  const result = await callInternalService<ConversationResponse>(
+  const result = await callUserFacing<ConversationResponse>(
     CHAT_URL,
     `/internal/v1/conversations/${encodeURIComponent(conversationId)}`,
     { method: "GET", userId, ...USER_FACING_BUDGET }
@@ -281,7 +374,7 @@ export async function forwardGetConversation(
 export async function forwardGetCapabilities(
   userId: string
 ): Promise<CapabilitiesResponse | null> {
-  const result = await callInternalService<CapabilitiesResponse>(
+  const result = await callUserFacing<CapabilitiesResponse>(
     CHAT_URL,
     "/internal/v1/capabilities",
     { method: "GET", userId, ...USER_FACING_BUDGET }
@@ -404,10 +497,7 @@ export async function forwardTranscribeAudio(
 // itself an error, it just means the first real chunk has to ride out the
 // cold start on its own, exactly as it would have without this.
 export async function warmChatService(): Promise<void> {
-  await callInternalService(CHAT_URL, "/internal/v1/ping", {
-    method: "GET",
-    ...BACKGROUND_BUDGET,
-  });
+  await ensureChatServiceAwake(BACKGROUND_DEADLINE_MS);
 }
 
 export async function forwardSummarizeVoiceSession(body: {
@@ -491,7 +581,7 @@ export async function forwardCatchMeUpDigest(
   userId: string,
   since: string
 ): Promise<CatchMeUpResponse | null> {
-  const result = await callInternalService<CatchMeUpResponse>(
+  const result = await callUserFacing<CatchMeUpResponse>(
     CHAT_URL,
     "/internal/v1/digest/catch-me-up",
     {
