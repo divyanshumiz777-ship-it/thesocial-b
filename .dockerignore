@@ -1,0 +1,19 @@
+# Local secrets — never bake into an image.
+.env
+.env.*
+!.env.example
+
+node_modules
+dist
+
+# Dev / test leftovers that the runtime image doesn't need.
+*.log
+audit-report.json
+test-router.ts
+tests
+vitest.config.ts
+
+# Uploads are written here at runtime; never ship local ones.
+public/temp/*
+
+.git
