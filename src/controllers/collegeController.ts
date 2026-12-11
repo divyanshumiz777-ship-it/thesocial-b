@@ -7,6 +7,7 @@ import redis from "../lib/redis.ts";
 import { isMailerConfigured, sendMail } from "../lib/mailer.ts";
 import { isAdult, parseDob } from "../lib/age.ts";
 import {
+  decryptString,
   emailHash,
   encryptString,
   hmacHex,
@@ -82,6 +83,30 @@ export const listColleges = async (c: Context) => {
   });
 };
 
+/**
+ * True when the user is tier "college" but their stored verification can't
+ * be read with this server's PLATFORM_* keys — e.g. it was written by a
+ * backend running with different keys against the same database. Such a
+ * verification is unusable (their picks can't be matched), so the user is
+ * asked to verify again, and verify/start lets them.
+ */
+export async function collegeVerificationStale(userId: string): Promise<boolean> {
+  if (!isPlatformCryptoConfigured()) return false;
+  const u = (await User.findById(userId).select("+collegeEmailEnc +collegeEmailHash tier collegeId").lean()) as {
+    tier?: string;
+    collegeId?: unknown;
+    collegeEmailEnc?: string;
+    collegeEmailHash?: string;
+  } | null;
+  if (!u || u.tier !== "college" || !u.collegeId) return false;
+  if (!u.collegeEmailEnc || !u.collegeEmailHash) return true;
+  try {
+    return !sameHex(emailHash(decryptString(u.collegeEmailEnc)), u.collegeEmailHash);
+  } catch {
+    return true;
+  }
+}
+
 async function profilePayload(userId: string) {
   const u = await loadPlatformUser(userId);
   if (!u) return null;
@@ -96,6 +121,8 @@ async function profilePayload(userId: string) {
     crushOptIn: u.crushOptIn === true,
     nickname: u.nickname ?? "",
     interests: u.interests ?? [],
+    /** Verified, but the stored verification is unreadable — must verify again. */
+    needsReverify: userIsCollege(u) ? await collegeVerificationStale(userId) : false,
   };
 }
 
@@ -176,7 +203,9 @@ export const startCollegeVerification = async (c: Context) => {
 
   const u = await loadPlatformUser(userId);
   if (!u) return c.json({ error: "User not found" }, 404);
-  if (userIsCollege(u)) return c.json({ error: "You're already verified.", code: "ALREADY_VERIFIED" }, 400);
+  if (userIsCollege(u) && !(await collegeVerificationStale(userId))) {
+    return c.json({ error: "You're already verified.", code: "ALREADY_VERIFIED" }, 400);
+  }
 
   const { college, reason } = await findCollegeForStudentEmail(normalized);
   if (!college) {

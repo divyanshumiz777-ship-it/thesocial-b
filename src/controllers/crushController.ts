@@ -161,7 +161,16 @@ export const addPick = async (c: Context) => {
     ) {
       return c.json({ error: "You can't pick this person.", code: "INVALID_TARGET" }, 400);
     }
-    toEmail = decryptString(t.collegeEmailEnc);
+    try {
+      toEmail = decryptString(t.collegeEmailEnc);
+    } catch {
+      // Their verification was written with different PLATFORM_* keys
+      // (collegeVerificationStale) — unusable until they verify again.
+      return c.json(
+        { error: "This person needs to verify their college email again before they can be picked.", code: "TARGET_REVERIFY" },
+        409,
+      );
+    }
     targetUserId = String(t._id);
   } else if (typeof body.email === "string" && body.email.trim()) {
     const { college } = await findCollegeForStudentEmail(body.email);
