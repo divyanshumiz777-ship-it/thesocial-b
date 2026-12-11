@@ -30,6 +30,7 @@ import {
 import { findCollegeForStudentEmail } from "./collegeController.ts";
 import type { PlatformUser } from "../middleware/platformGuards.ts";
 import { PLATFORM_EVENTS } from "../constants/platformEvents.ts";
+import { ACTIVE_ACCOUNT_FILTER } from "../lib/accountStatus.ts";
 
 /**
  * Crush Match (CLAUDE.md §6.3). Mounted at /api/v1/crush behind
@@ -92,7 +93,7 @@ export const listMyPicks = async (c: Context) => {
   const targets = picks.length
     ? ((await User.find({
         collegeEmailHash: { $in: picks.map((p) => p.targetHash) },
-        accountStatus: "active",
+        ...ACTIVE_ACCOUNT_FILTER, // a missing accountStatus (older accounts) means active
         // Only people search would show anyway (own college, opted in):
         // otherwise picking an email would reveal whose account it is.
         collegeId: me.collegeId,
@@ -242,7 +243,7 @@ export const searchCrushCandidates = async (c: Context) => {
     tier: "college",
     crushOptIn: true,
     ageVerified18: true,
-    accountStatus: "active",
+    ...ACTIVE_ACCOUNT_FILTER, // a missing accountStatus (older accounts) means active
     blockedUsers: { $ne: me._id },
     $or: [{ name: re }, { username: re }],
   })
