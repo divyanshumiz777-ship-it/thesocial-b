@@ -16,6 +16,19 @@ export const openKeys = {
 export const WAITING_TTL_S = 120;
 export const SESSION_TTL_S = 2 * 60 * 60;
 export const RECENT_TTL_S = 60 * 60;
+
+/**
+ * How long two people who just chatted are kept apart (CLAUDE.md §6.5: the
+ * same pair isn't rematched). OPEN_RECENT_TTL_S overrides the 1-hour
+ * default; 0 turns the rule off (testing with two accounts, or very low
+ * traffic). Read per call so a restart with new env applies.
+ */
+export function recentTtlSeconds(): number {
+  const raw = process.env.OPEN_RECENT_TTL_S?.trim();
+  if (!raw) return RECENT_TTL_S;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : RECENT_TTL_S;
+}
 export const GENERAL_FALLBACK_MS = 10_000;
 export const MAX_SESSIONS_PER_HOUR = 60;
 /** Reports received in 24 h before a user is put on cooldown. */

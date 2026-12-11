@@ -15,7 +15,7 @@ import {
   MAX_SESSIONS_PER_HOUR,
   MAX_TAGS,
   openKeys,
-  RECENT_TTL_S,
+  recentTtlSeconds,
   REPORT_COOLDOWN_THRESHOLD,
   SESSION_TTL_S,
   type OpenMode,
@@ -89,7 +89,7 @@ async function isBlockedEitherWay(a: string, b: string): Promise<boolean> {
 }
 
 async function compatible(me: WaitingEntry, otherId: string): Promise<boolean> {
-  if (await redis.sismember(openKeys.recent(me.userId), otherId)) return false;
+  if (recentTtlSeconds() > 0 && (await redis.sismember(openKeys.recent(me.userId), otherId))) return false;
   return !(await isBlockedEitherWay(me.userId, otherId));
 }
 
@@ -129,7 +129,8 @@ async function startSession(io: Server, a: WaitingEntry, b: WaitingEntry): Promi
   const sessionId = new mongoose.Types.ObjectId().toHexString();
   const room = openKeys.room(sessionId);
   const now = Date.now();
-  await redis
+  const recentTtl = recentTtlSeconds();
+  const tx = redis
     .multi()
     .hmset(openKeys.session(sessionId), {
       userA: a.userId,
@@ -143,12 +144,14 @@ async function startSession(io: Server, a: WaitingEntry, b: WaitingEntry): Promi
     })
     .expire(openKeys.session(sessionId), SESSION_TTL_S)
     .set(openKeys.userSession(a.userId), sessionId, "EX", SESSION_TTL_S)
-    .set(openKeys.userSession(b.userId), sessionId, "EX", SESSION_TTL_S)
-    .sadd(openKeys.recent(a.userId), b.userId)
-    .expire(openKeys.recent(a.userId), RECENT_TTL_S)
-    .sadd(openKeys.recent(b.userId), a.userId)
-    .expire(openKeys.recent(b.userId), RECENT_TTL_S)
-    .exec();
+    .set(openKeys.userSession(b.userId), sessionId, "EX", SESSION_TTL_S);
+  if (recentTtl > 0) {
+    tx.sadd(openKeys.recent(a.userId), b.userId)
+      .expire(openKeys.recent(a.userId), recentTtl)
+      .sadd(openKeys.recent(b.userId), a.userId)
+      .expire(openKeys.recent(b.userId), recentTtl);
+  }
+  await tx.exec();
   await Promise.all([bumpCounter(openKeys.sessionCount(a.userId), 3600), bumpCounter(openKeys.sessionCount(b.userId), 3600)]);
 
   clearLocalWait(a.socketId);

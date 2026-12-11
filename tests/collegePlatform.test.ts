@@ -5,6 +5,7 @@ import { evaluateEligibility, nextStateOnAllow, MEDIA_MIN_MESSAGES } from "../sr
 import { eventPhase, validateEventWindow } from "../src/lib/crush/crushEvents.ts";
 import { normalizeInterests } from "../src/controllers/collegeController.ts";
 import { sideOf } from "../src/lib/openChat/openChatSocket.ts";
+import { recentTtlSeconds } from "../src/lib/openChat/openKeys.ts";
 import { addDays, crushMode, dailyRound, localDayKey, parseDailyWindow } from "../src/lib/crush/crushSchedule.ts";
 
 describe("age", () => {
@@ -154,5 +155,24 @@ describe("daily crush schedule", () => {
     // New York, spring-forward day: 19:00 EDT = 23:00Z.
     const r = dailyRound("2027-03-14", "America/New_York", parseDailyWindow("19:00-20:00"));
     expect(r.opensAt.toISOString()).toBe("2027-03-14T23:00:00.000Z");
+  });
+});
+
+describe("open chat recent-partner cooldown", () => {
+  it("defaults to 1 hour, accepts 0 (off) and integers, ignores junk", () => {
+    const prev = process.env.OPEN_RECENT_TTL_S;
+    const at = (v: string | undefined) => {
+      if (v === undefined) delete process.env.OPEN_RECENT_TTL_S;
+      else process.env.OPEN_RECENT_TTL_S = v;
+      return recentTtlSeconds();
+    };
+    expect(at(undefined)).toBe(3600);
+    expect(at("0")).toBe(0);
+    expect(at("120")).toBe(120);
+    expect(at("-5")).toBe(3600);
+    expect(at("abc")).toBe(3600);
+    expect(at("1.5")).toBe(3600);
+    if (prev === undefined) delete process.env.OPEN_RECENT_TTL_S;
+    else process.env.OPEN_RECENT_TTL_S = prev;
   });
 });

@@ -26,6 +26,13 @@
  * Apply:
  *   npx tsx src/models/migrations/016_rekey_platform_crypto.ts --apply
  *
+ * Duplicates: because the two key sets hash the same email differently, the
+ * one-email-one-account check couldn't see that an email verified locally
+ * was also verified on the live backend. Such duplicates are reported; add
+ * --unverify-duplicates (with --apply) to reset them to tier "open" (the
+ * account stays, only its college verification and crush opt-in go). The
+ * account verified with the live keys keeps the email.
+ *
  * Prints counts only — never emails, hashes or keys (CLAUDE.md §12.3).
  */
 
@@ -94,6 +101,7 @@ function resolveKeys(): { next: PlatformKeys; old: PlatformKeys; oldSource: stri
 
 async function run(): Promise<void> {
   const apply = process.argv.includes("--apply");
+  const unverifyDuplicates = process.argv.includes("--unverify-duplicates");
   const { next, old, oldSource } = resolveKeys();
   const uri = process.env.MONGO_URI;
   if (!uri) {
@@ -110,7 +118,7 @@ async function run(): Promise<void> {
   // ── 1. Users' verified college emails ────────────────────────────────
   // Every readable college email, by user id — needed to rebuild pairHash.
   const emailOf = new Map<string, string>();
-  const u = { healthy: 0, rekeyed: 0, unreadable: 0, conflict: 0, changedMeanwhile: 0 };
+  const u = { healthy: 0, rekeyed: 0, unreadable: 0, conflict: 0, unverified: 0, changedMeanwhile: 0 };
   const userCursor = users.find(
     { collegeEmailEnc: { $type: "string" } },
     { projection: { collegeEmailEnc: 1, collegeEmailHash: 1 } },
@@ -133,9 +141,20 @@ async function run(): Promise<void> {
     const holder = await users.findOne({ collegeEmailHash: newHash, _id: { $ne: doc._id } }, { projection: { _id: 1 } });
     if (holder) {
       // The same email is already verified (with the live keys) on another
-      // account — unique per email, so leave this one for a re-verify.
+      // account. One college email = one account, and the other account is
+      // the valid one, so this duplicate can only be un-verified.
       u.conflict++;
       emailOf.delete(id);
+      if (apply && unverifyDuplicates) {
+        const res = await users.updateOne(
+          { _id: doc._id, collegeEmailEnc: doc.collegeEmailEnc },
+          {
+            $set: { tier: "open", crushOptIn: false },
+            $unset: { collegeId: "", collegeEmailHash: "", collegeEmailEnc: "", collegeVerifiedAt: "" },
+          },
+        );
+        u.unverified += res.modifiedCount;
+      }
       continue;
     }
     if (apply) {
@@ -152,7 +171,8 @@ async function run(): Promise<void> {
   }
   console.log(
     `[016] users: ${u.healthy} already fine, ${u.rekeyed} ${apply ? "re-keyed" : "to re-key"}, ` +
-      `${u.unreadable} unreadable (must verify again), ${u.conflict} skipped (email already verified on another account)` +
+      `${u.unreadable} unreadable (must verify again), ${u.conflict} duplicate (email already verified on another account` +
+      (unverifyDuplicates ? (apply ? `; ${u.unverified} un-verified)` : "; would be un-verified)") : "; add --unverify-duplicates to un-verify)") +
       (u.changedMeanwhile ? `, ${u.changedMeanwhile} changed during the run (skipped)` : ""),
   );
 
