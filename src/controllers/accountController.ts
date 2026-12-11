@@ -1,4 +1,6 @@
 import type { Context } from "hono";
+import CrushPick from "../models/CrushPick.ts";
+import CrushMatch from "../models/CrushMatch.ts";
 import mongoose from "mongoose";
 import argon2 from "argon2";
 import type { Server } from "socket.io";
@@ -280,8 +282,20 @@ export const deleteAccount = async (
           mutedUsers: [],
           servers: [],
           roles: [],
+          tier: "open",
+          crushOptIn: false,
+          ageVerified18: false,
         },
         $unset: {
+          // College platform data (CLAUDE.md §12.10). Removing the email
+          // hash frees the college email for a fresh account.
+          dob: 1,
+          collegeId: 1,
+          collegeEmailHash: 1,
+          collegeEmailEnc: 1,
+          collegeVerifiedAt: 1,
+          nickname: 1,
+          interests: 1,
           username: 1,
           password: 1,
           providerAccountId: 1,
@@ -305,6 +319,10 @@ export const deleteAccount = async (
     // 2. Unlink them from everyone else and erase personal records.
     const serverIds = await leaveAllServers(id);
     await Promise.all([
+      // Their crush picks and matches go too (their matched chats are
+      // handled with the rest of their conversations below).
+      CrushPick.deleteMany({ fromUserId: uid }),
+      CrushMatch.deleteMany({ $or: [{ userA: uid }, { userB: uid }] }),
       leaveAllGroups(id),
       User.updateMany(
         { $or: [{ friends: uid }, { blockedUsers: uid }, { mutedUsers: uid }] },

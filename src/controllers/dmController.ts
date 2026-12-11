@@ -1,5 +1,6 @@
 import { getPublicWebUrl } from "../lib/corsOrigins.ts";
 import { Context } from "hono";
+import { checkMatchAttachmentPolicy, isMatchChat, type MatchConversation } from "../lib/crush/matchMedia.ts";
 import mongoose from "mongoose";
 import Conversation, { pairKey } from "../models/Conversation.ts";
 import Message from "../models/Message.ts";
@@ -164,11 +165,23 @@ export const createDm = async (c: Context) => {
       mongoose.Types.ObjectId.createFromHexString(receiverId)
     );
 
-    if (!isFriend) {
+    // Crush matches can message without being friends (CLAUDE.md §5).
+    const matchConv = existingConversation as unknown as MatchConversation | null;
+    const isActiveMatch = isMatchChat(matchConv) && matchConv?.matchStatus === "active";
+
+    if (!isFriend && !isActiveMatch) {
       return c.json(
         { error: "You can only message friends. Send a friend request first." },
         403
       );
+    }
+
+    // Matched chats: uploaded files only once both users allowed images,
+    // images only, and a daily cap in the first week (CLAUDE.md §6.4). GIFs
+    // and stickers come from the pickers, not the user's camera roll.
+    if (matchConv && isMatchChat(matchConv) && Array.isArray(attachments) && attachments.length > 0) {
+      const denied = await checkMatchAttachmentPolicy(matchConv, attachments);
+      if (denied) return c.json({ error: denied.error, code: denied.code }, denied.status);
     }
 
     if (dmBlocked) {
@@ -452,7 +465,11 @@ export const findOrRestoreDm = async (c: Context) => {
     }
 
     const isFriend = me.friends?.some((f) => f.toString() === receiverId);
-    if (!isFriend) {
+    // An active crush match can open their chat without being friends
+    // (same rule as createDm).
+    const matchConv = conversation as unknown as MatchConversation | null;
+    const isActiveMatch = isMatchChat(matchConv) && matchConv?.matchStatus === "active";
+    if (!isFriend && !isActiveMatch) {
       return c.json(
         { error: "You can only message friends. Send a friend request first." },
         403

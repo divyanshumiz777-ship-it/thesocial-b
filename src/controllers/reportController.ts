@@ -1,3 +1,6 @@
+import { revokeMediaForPair } from "../lib/crush/matchMedia.ts";
+import { PLATFORM_EVENTS } from "../constants/platformEvents.ts";
+import { getIoInstance } from "../config/socket.ts";
 import { Context } from "hono";
 import mongoose from "mongoose";
 import UserReport, { REPORT_REASONS, REPORT_CONTENT_TYPES } from "../models/UserReport.ts";
@@ -109,6 +112,22 @@ export const reportUser = async (c: Context) => {
           : undefined,
       snippet: trimmedSnippet,
     });
+
+    // A report between a matched pair revokes image consent in their chat
+    // (CLAUDE.md §6.4). Fire-and-forget: the report itself already stands.
+    void revokeMediaForPair(String(me.id), String(reportedUserId))
+      .then((chatId) => {
+        if (!chatId) return;
+        try {
+          const io = getIoInstance();
+          for (const uid of [String(me.id), String(reportedUserId)]) {
+            io.to(uid).emit(PLATFORM_EVENTS.MEDIA_STATE, { chatId, mediaState: "revoked" });
+          }
+        } catch {
+          /* socket server not up (tests) */
+        }
+      })
+      .catch((err) => console.error("[report] media revoke failed:", (err as Error).message));
 
     void triageReportAsync(report._id.toString(), {
       reason,

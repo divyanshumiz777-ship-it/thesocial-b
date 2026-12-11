@@ -24,7 +24,8 @@ export interface INotification extends Document {
     | "banned"
     | "muted"
     | "appeal_resolved"
-    | "tip_received";
+    | "tip_received"
+    | "crush_matched";
   title: string;
   message: string;
   metadata?: {
@@ -82,6 +83,7 @@ const NotificationSchema = new Schema<INotification>(
         "muted",
         "appeal_resolved",
         "tip_received",
+        "crush_matched",
       ],
       required: true,
       index: true,

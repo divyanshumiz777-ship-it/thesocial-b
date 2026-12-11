@@ -24,6 +24,24 @@ interface IUser extends Document {
     conversations?: Types.ObjectId[];
     groups?: Types.ObjectId[];
   };
+  // ── College platform (CLAUDE.md §5) ──────────────────────────────────
+  // Date of birth, set once by the user (it can't be changed afterwards, so
+  // the 18+ gate can't be retried). ageVerified18 is derived from it.
+  dob?: Date;
+  ageVerified18?: boolean;
+  // "open" = signed in; "college" = verified a student college email.
+  tier?: "open" | "college";
+  collegeId?: Types.ObjectId;
+  // HMAC of the verified college email (unique: one account per college
+  // email, so a banned account's email can't be reused) and an AES-GCM copy
+  // used only for crush matching. Neither is selected by default.
+  collegeEmailHash?: string;
+  collegeEmailEnc?: string;
+  collegeVerifiedAt?: Date;
+  crushOptIn?: boolean;
+  // Open Chat identity: strangers see only this nickname and the tags.
+  nickname?: string;
+  interests?: string[];
   website?: string;
   location?: string;
   bannerUrl?: string;
@@ -198,6 +216,16 @@ const UserSchema = new Schema<IUser>({
   lastSeen: { type: Date, default: Date.now },
   lastDisconnectedAt: { type: Date },
   catchMeUpSeenAt: { type: Date },
+  dob: { type: Date },
+  ageVerified18: { type: Boolean, default: false },
+  tier: { type: String, enum: ["open", "college"], default: "open" },
+  collegeId: { type: Schema.Types.ObjectId, ref: "College" },
+  collegeEmailHash: { type: String, select: false },
+  collegeEmailEnc: { type: String, select: false },
+  collegeVerifiedAt: { type: Date },
+  crushOptIn: { type: Boolean, default: false },
+  nickname: { type: String, trim: true, maxlength: 24 },
+  interests: { type: [String], default: undefined },
   tipsEnabled: { type: Boolean, default: false },
   provider: { type: String, default: "credentials" },
   providerAccountId: { type: String },
@@ -296,6 +324,8 @@ UserSchema.index(
   { name: "text", username: "text", email: "text", about: "text" },
   { weights: { name: 10, username: 8, email: 4, about: 1 } }
 );
+UserSchema.index({ collegeEmailHash: 1 }, { unique: true, sparse: true });
+UserSchema.index({ collegeId: 1, crushOptIn: 1 });
 UserSchema.index({ lastSeen: 1 });
 UserSchema.index({ provider: 1, providerAccountId: 1 });
 // "Who has blocked the viewer": User.find({ blockedUsers: viewerId }) runs on

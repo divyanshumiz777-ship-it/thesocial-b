@@ -51,6 +51,10 @@ return count
 // Route-class limits
 function getLimit(path: string): { window: number; max: number } {
   if (path.startsWith("/api/v1/auth/")) return { window: 60_000, max: 10 };
+  // College email codes. Per IP, and a whole campus can share one NAT IP, so
+  // this is generous; per-user abuse is stopped by the 60 s resend cooldown
+  // and the 5-try limit in collegeController.
+  if (path.startsWith("/api/v1/college/verify/")) return { window: 60_000, max: 30 };
   // Every assistant chat/search is an LLM or embedding call against one
   // shared provider quota — far tighter than the general API budget.
   if (path.startsWith("/api/v1/assistant/") && !path.startsWith("/api/v1/assistant/capabilities"))
@@ -116,7 +120,13 @@ export const rateLimit = async (c: Context, next: Next) => {
   const path = new URL(c.req.url).pathname;
   const { window, max } = getLimit(path);
   const now = Date.now();
-  const key = `rl:${ip}:${path.split("/").slice(0, 4).join("/")}`;
+  // Buckets are the first three path segments (/api/v1/<area>). The college
+  // verify endpoints get their own, tighter bucket so profile reads on the
+  // same screen don't use up the code-sending allowance (and vice versa).
+  const bucket = path.startsWith("/api/v1/college/verify/")
+    ? "/api/v1/college/verify"
+    : path.split("/").slice(0, 4).join("/");
+  const key = `rl:${ip}:${bucket}`;
 
   try {
     const count = (await withTimeout(

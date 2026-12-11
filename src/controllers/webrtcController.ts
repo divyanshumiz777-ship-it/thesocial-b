@@ -27,14 +27,19 @@ const noTurn = (c: Context) => {
   return c.json({ iceServers: [] });
 };
 
-export const getTurnCredentials = async (c: Context) => {
+/**
+ * Fresh short-lived ICE servers from Cloudflare, or [] when TURN isn't
+ * configured or the upstream fails (callers degrade to STUN-only). Shared by
+ * the REST endpoint below and Open Chat's open:matched (lib/openChat).
+ */
+export async function fetchIceServers(): Promise<unknown[]> {
   const keyId = process.env.CLOUDFLARE_TURN_KEY_ID;
   const apiToken = process.env.CLOUDFLARE_TURN_API_TOKEN;
 
   if (!keyId || !apiToken) {
     // No TURN configured — client falls back to its own STUN-only default
     // rather than erroring the whole call setup.
-    return noTurn(c);
+    return [];
   }
 
   try {
@@ -52,14 +57,18 @@ export const getTurnCredentials = async (c: Context) => {
     );
     if (!res.ok) {
       console.error(`getTurnCredentials: Cloudflare returned ${res.status}`, await res.text());
-      return noTurn(c);
+      return [];
     }
     const data = await res.json();
     console.log(`getTurnCredentials: fetched ${data.iceServers?.length ?? 0} ICE server entries from Cloudflare`);
-    const iceServers = data.iceServers ?? [];
-    return iceServers.length ? c.json({ iceServers }) : noTurn(c);
+    return Array.isArray(data.iceServers) ? data.iceServers : [];
   } catch (err) {
     console.error("getTurnCredentials: request to Cloudflare failed:", err);
-    return noTurn(c);
+    return [];
   }
+}
+
+export const getTurnCredentials = async (c: Context) => {
+  const iceServers = await fetchIceServers();
+  return iceServers.length ? c.json({ iceServers }) : noTurn(c);
 };

@@ -62,6 +62,10 @@ export const CACHE_SKIP_PATH_PREFIXES: readonly string[] = [
   // opened within a minute of a read showed stale ticks (cached 60s by default)
   "/api/v1/dm/mute-status/", // must reflect a mute toggled from the chat list
   "/api/v1/chat-lock", // lock state changes on every lock/unlock/code change
+  "/api/v1/college/", // tier/age/opt-in drive access checks; must be live
+  // right after verifying an email or setting a date of birth
+  "/api/v1/crush/", // picks, matches and media consent are per-user and
+  // change on every tap; a cached copy would resurrect a removed pick
   "/api/v1/dm/groups", // group list hides locked groups (and lists ONLY them
   // with a chat-lock token) — a cached copy would show the wrong set
   "/api/v1/assistant/", // per-user answers, plus /status diagnostics that must

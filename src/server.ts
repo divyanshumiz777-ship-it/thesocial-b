@@ -53,6 +53,8 @@ import {
   startGroupCallReaper,
 } from "./lib/groupCallService.ts";
 import { isAdminEmail } from "./lib/admin.ts";
+import { startCrushRevealScheduler } from "./lib/crush/crushReveal.ts";
+import { registerOpenChatHandlers } from "./lib/openChat/openChatSocket.ts";
 import {
   getRequestMetricsWindow,
   checkMongoHealth,
@@ -210,6 +212,8 @@ async function startServer() {
     // "call in progress" forever. See each service's reaper comment.
     startDMCallReaper(io);
     startGroupCallReaper(io);
+    // Crush Match reveal sweep (lib/crush/crushReveal.ts) — idempotent.
+    startCrushRevealScheduler(() => io);
 
     // ── Socket.IO authentication middleware ───────────────────────────────────
     // Rejections are now logged server-side (they previously were not) —
@@ -1558,6 +1562,11 @@ async function startServer() {
       socket.on("user:logout", () => {
         if (connectedUserId) markOffline(connectedUserId, { immediate: true });
       });
+
+      // Open Chat (lib/openChat/openChatSocket.ts): open:* and rtc:* events,
+      // each verified against the server-side session; adds its own
+      // disconnect cleanup.
+      registerOpenChatHandlers(io, socket, connectedUserId);
 
       // ── Disconnect ──────────────────────────────────────────────────────────
 

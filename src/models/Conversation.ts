@@ -8,7 +8,19 @@ export interface IConversation {
   hiddenFor?: Schema.Types.ObjectId[];
   deletedFor?: Schema.Types.ObjectId[];
   deletedAt?: Map<string, Date>;
+  // Crush Match (CLAUDE.md §6.3/§6.4): a pair's chat becomes a "match" chat
+  // when the reveal finds a mutual pick. Image sharing in it starts locked.
+  kind?: "dm" | "match";
+  matchId?: Schema.Types.ObjectId;
+  matchStatus?: "active" | "unmatched";
+  matchedAt?: Date;
+  mediaState?: MediaState;
+  mediaStateChangedAt?: Date;
+  mediaAllowedBy?: Schema.Types.ObjectId[];
 }
+
+export type MediaState = "locked" | "eligible" | "requested" | "both_agreed" | "revoked";
+export const MEDIA_STATES: MediaState[] = ["locked", "eligible", "requested", "both_agreed", "revoked"];
 
 const ConversationSchema = new Schema(
   {
@@ -22,6 +34,13 @@ const ConversationSchema = new Schema(
       of: Date,
       default: new Map(),
     },
+    kind: { type: String, enum: ["dm", "match"] },
+    matchId: { type: Schema.Types.ObjectId, ref: "CrushMatch" },
+    matchStatus: { type: String, enum: ["active", "unmatched"] },
+    matchedAt: { type: Date },
+    mediaState: { type: String, enum: MEDIA_STATES },
+    mediaStateChangedAt: { type: Date },
+    mediaAllowedBy: { type: [{ type: Schema.Types.ObjectId, ref: "User" }], default: undefined },
   },
   {
     timestamps: true,
