@@ -15,6 +15,7 @@ import {
   encodeCursor,
   isSupportPriority,
   isSupportStatus,
+  isSupportCategory,
   parseMessage,
   parseNewTicket,
 } from "../lib/supportTicket.ts";
@@ -281,6 +282,8 @@ export const closeMyTicket = async (c: Context) => {
 export const adminListTickets = async (c: Context) => {
   const status = c.req.query("status");
   const priority = c.req.query("priority");
+  const category = c.req.query("category");
+  if (category && !isSupportCategory(category)) return c.json({ error: "Invalid category" }, 400);
   if (status && !isSupportStatus(status)) return c.json({ error: "Invalid status" }, 400);
   if (priority && !isSupportPriority(priority)) return c.json({ error: "Invalid priority" }, 400);
   const limit = clampInt(c.req.query("limit"), PAGE_DEFAULT, 1, PAGE_MAX);
@@ -290,6 +293,7 @@ export const adminListTickets = async (c: Context) => {
   const filter: Record<string, unknown> = { ...(after ?? {}) };
   if (status) filter.status = status;
   if (priority) filter.priority = priority;
+  if (category) filter.category = category;
 
   const [items, counts] = await Promise.all([
     SupportTicket.find(filter)

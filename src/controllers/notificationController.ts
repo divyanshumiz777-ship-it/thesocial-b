@@ -99,8 +99,9 @@ export const createNotification = async (data: {
     // independent, equally-optional channels — a user may have subscriptions
     // on either, both, or neither.
     const pushPayload = {
-      title: data.title,
-      body: data.message,
+      // Lock screens can be seen by anyone. Keep detail inside the authenticated app.
+      title: "TheSocial",
+      body: "You have a new notification.",
       actionUrl: data.actionUrl,
       notificationId: notification._id.toString(),
       // A ring that arrives after the call is over is just confusing.

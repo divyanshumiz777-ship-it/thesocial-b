@@ -225,17 +225,23 @@ export const getAdminReports = async (c: Context) => {
       50,
     );
 
+    if (!["pending", "reviewed", "dismissed"].includes(status)) return c.json({ error: "Invalid status" }, 400);
+    const page = Number(c.req.query("page") ?? 1);
+    if (!Number.isInteger(page) || page < 1 || page > 10000) return c.json({ error: "Invalid page" }, 400);
     const reports = await UserReport.find({ status })
       // Highest-severity, untriaged-last — a queue with zero severity signal
       // was the whole problem this bridges; sort so "high" surfaces first
       // without hiding reports triage never got to (missing sorts last via
       // the $ifNull-style fallback below).
-      .sort({ createdAt: -1 })
-      .limit(limit)
+      .sort({ createdAt: -1, _id: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit + 1)
       .populate("reporter", "name email")
       .populate("reportedUser", "name email")
       .lean();
 
+    const hasMore = reports.length > limit;
+    if (hasMore) reports.pop();
     const severityRank: Record<string, number> = { high: 0, medium: 1, low: 2 };
     reports.sort((a, b) => {
       const ra = a.triage ? severityRank[a.triage.severity] ?? 3 : 3;
@@ -243,7 +249,7 @@ export const getAdminReports = async (c: Context) => {
       return ra - rb;
     });
 
-    return c.json({ reports, status, count: reports.length });
+    return c.json({ reports, status, count: reports.length, hasMore });
   } catch (error) {
     console.error("Error fetching admin reports:", error);
     return c.json({ error: "Failed to fetch reports" }, 500);
@@ -303,7 +309,13 @@ export const resolveReport = async (c: Context) => {
     if (action === "dismiss") {
       report.status = "dismissed";
       report.resolution = { action: "dismiss", resolvedBy: admin.id, resolvedAt: new Date() };
-      await report.save();
+      await mongoose.connection.transaction(async session => {
+        await report.save({ session });
+        await AuditLog.create([{
+          scope: "platform", action: "report_dismissed", performedBy: admin.id,
+          targetType: "user_report", targetId: report._id,
+        }], { session });
+      });
       io.to("admin-live").emit("admin:report-resolved", { reportId, action: "dismiss" });
       return c.json({ message: "Report dismissed" });
     }
@@ -598,7 +610,7 @@ export const getAdminAiReports = async (c: Context) => {
     const reports = await AiContentReport.find({ status })
       .sort({ createdAt: -1 })
       .limit(limit)
-      .populate("reporter", "name username")
+      .select("_id surface reason details content createdAt status")
       .lean();
     return c.json({ reports });
   } catch (error) {
@@ -614,7 +626,18 @@ export const resolveAiReport = async (c: Context) => {
   if (body.status !== "reviewed" && body.status !== "dismissed") {
     return c.json({ error: "status must be reviewed or dismissed" }, 400);
   }
-  const updated = await AiContentReport.findByIdAndUpdate(reportId, { status: body.status }, { new: true }).lean();
-  if (!updated) return c.json({ error: "Report not found" }, 404);
+  const updated = await mongoose.connection.transaction(async session => {
+    const report = await AiContentReport.findOneAndUpdate(
+      { _id: reportId, status: "pending" }, { status: body.status }, { new: true, session },
+    ).select("_id status").lean();
+    if (report) {
+      await AuditLog.create([{
+        scope: "platform", action: `ai_report_${body.status}`, performedBy: c.get("user").id,
+        targetType: "ai_report", targetId: reportId,
+      }], { session });
+    }
+    return report;
+  });
+  if (!updated) return c.json({ error: "Report no longer pending" }, 409);
   return c.json({ report: updated });
 };

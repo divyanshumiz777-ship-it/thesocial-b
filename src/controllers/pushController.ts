@@ -110,7 +110,7 @@ export const registerDeviceToken = async (c: Context) => {
       platform?: "android" | "ios";
     };
 
-    if (!fcmToken || (platform !== "android" && platform !== "ios")) {
+    if (typeof fcmToken !== "string" || !fcmToken.trim() || fcmToken.length > 4096 || (platform !== "android" && platform !== "ios")) {
       return c.json({ error: "fcmToken and a valid platform are required" }, 400);
     }
 
@@ -142,7 +142,7 @@ export const unregisterDeviceToken = async (c: Context) => {
     const user = c.get("user");
     const body = await c.req.json().catch(() => ({}));
     const { fcmToken } = body as { fcmToken?: string };
-    if (!fcmToken) {
+    if (typeof fcmToken !== "string" || !fcmToken.trim() || fcmToken.length > 4096) {
       return c.json({ error: "fcmToken is required" }, 400);
     }
     await PushSubscription.deleteMany({ user: user.id, fcmToken });

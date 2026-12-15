@@ -1,4 +1,6 @@
 import "dotenv/config";
+import SupportTicket from "./models/SupportTicket.ts";
+import UserReport from "./models/UserReport.ts";
 import { deliverPendingOnConnect } from "./lib/dmDelivery.ts";
 import { isSessionAccountActive } from "./lib/accountStatus.ts";
 import mongoose from "mongoose";
@@ -707,10 +709,23 @@ async function startServer() {
     // much tighter cadence. Gated on the "admin-live" room actually having a
     // member so an idle/closed dashboard costs zero DB queries.
     const ADMIN_LIVE_STATS_INTERVAL_MS = 5_000;
+    let queueSample: { pendingReports: number; activeTickets: number; suggestions: number; sampledAt: number } | undefined;
+    let sampling = false;
     setInterval(async () => {
       const room = io.sockets.adapter.rooms.get("admin-live");
-      if (!room || room.size === 0) return;
+      if (!room || room.size === 0 || sampling) return;
+      sampling = true;
       try {
+        if (!queueSample || Date.now() - queueSample.sampledAt >= 30_000) {
+          const active = { status: { $in: ["open", "in_progress"] } };
+          const [pendingReports, activeTickets, suggestions] = await Promise.all([
+            UserReport.countDocuments({ status: "pending" }).maxTimeMS(2000),
+            SupportTicket.countDocuments(active).maxTimeMS(2000),
+            SupportTicket.countDocuments({ ...active, category: "feature_request" }).maxTimeMS(2000),
+          ]).catch(() => []);
+          queueSample = pendingReports === undefined ? undefined :
+            { pendingReports, activeTickets, suggestions, sampledAt: Date.now() };
+        }
         const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
         const startOfToday = new Date();
         startOfToday.setHours(0, 0, 0, 0);
@@ -734,6 +749,7 @@ async function startServer() {
         ]);
 
         io.to("admin-live").emit("admin:live-stats", {
+          ...queueSample,
           onlineUsers: onlineUsers.size,
           activeVoiceSessions,
           messagesLast5Min,
@@ -748,6 +764,8 @@ async function startServer() {
         });
       } catch (err) {
         console.error("admin live-stats interval error:", err);
+      } finally {
+        sampling = false;
       }
     }, ADMIN_LIVE_STATS_INTERVAL_MS);
 

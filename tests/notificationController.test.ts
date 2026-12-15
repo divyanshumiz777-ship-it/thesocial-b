@@ -5,6 +5,8 @@ vi.mock("../src/models/Notification.ts", () => ({ default: { create: vi.fn() } }
 vi.mock("../src/lib/webPush.ts", () => ({ sendPushToUser: vi.fn() }));
 vi.mock("../src/lib/fcmPush.ts", () => ({ sendFcmToUser: vi.fn() }));
 
+import { sendPushToUser } from "../src/lib/webPush.ts";
+import { sendFcmToUser } from "../src/lib/fcmPush.ts";
 import User from "../src/models/User.ts";
 import Notification from "../src/models/Notification.ts";
 import {
@@ -57,6 +59,12 @@ describe("createNotification", () => {
     expect(result.sender).toEqual({ _id: SENDER, name: "Sender", profilePic: "s.jpg" });
     expect(result.recipient).toEqual({ _id: RECIPIENT, name: "Recipient" });
     expect(result.type).toBe("follow");
+    expect(result.message).toBe("m");
+    for (const send of [sendPushToUser, sendFcmToUser]) {
+      expect(send).toHaveBeenCalledWith(RECIPIENT, expect.objectContaining({
+        title: "TheSocial", body: "You have a new notification.",
+      }));
+    }
     // Block/mute lists are never part of the returned shape.
     expect(JSON.stringify(result)).not.toContain("blockedUsers");
     expect(User.findById).toHaveBeenCalledTimes(2);

@@ -56,6 +56,15 @@ describe("registerDeviceToken", () => {
     );
   });
 
+  it("rejects malformed tokens before changing any device registration", async () => {
+    for (const fcmToken of [{ $ne: null }, ["bad"], " ", "x".repeat(4097)]) {
+      const { c, calls } = mockContext({ body: { fcmToken, platform: "android" } });
+      await registerDeviceToken(c);
+      expect(calls[0].status).toBe(400);
+    }
+    expect(PushSubscription.deleteMany).not.toHaveBeenCalled();
+  });
+
   it("400s when fcmToken is missing", async () => {
     const { c, calls } = mockContext({ body: { platform: "android" } });
     await registerDeviceToken(c);
