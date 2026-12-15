@@ -175,6 +175,65 @@ describe("send result + payload (closed-app delivery)", () => {
   });
 });
 
+describe("targeted send (Settings test from one device)", () => {
+  it("pushes only to the given token and reports this device's outcome", async () => {
+    (PushSubscription.find as any).mockReturnValue({ lean: () => Promise.resolve([{ _id: "tab", fcmToken: "tablet-token" }]) });
+    const fetchMock = mockFetch({});
+    const result = await sendFcmToUser(USER_ID, { title: "t", body: "b" }, { onlyToken: "tablet-token" });
+    expect((PushSubscription.find as any).mock.calls[0][0]).toMatchObject({ user: USER_ID, fcmToken: "tablet-token" });
+    const calls = sendCalls(fetchMock);
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0][1].body).message.token).toBe("tablet-token");
+    expect(result.thisDevice).toEqual({ status: "sent" });
+  });
+
+  it("says not_registered when this device's token isn't on the account (the phone can't mask it)", async () => {
+    (PushSubscription.find as any).mockReturnValue({ lean: () => Promise.resolve([]) });
+    const fetchMock = mockFetch({});
+    const result = await sendFcmToUser(USER_ID, { title: "t", body: "b" }, { onlyToken: "unknown-token" });
+    expect(sendCalls(fetchMock)).toHaveLength(0);
+    expect(result).toMatchObject({ devices: 0, sent: 0, thisDevice: { status: "not_registered" } });
+  });
+
+  it("reports FCM's specific error code (SENDER_ID_MISMATCH) without pruning", async () => {
+    (PushSubscription.find as any).mockReturnValue({ lean: () => Promise.resolve([{ _id: "tab", fcmToken: "tok" }]) });
+    mockFetch({
+      sendResponse: {
+        ok: false,
+        json: {
+          error: {
+            status: "PERMISSION_DENIED",
+            details: [{ "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", errorCode: "SENDER_ID_MISMATCH" }],
+          },
+        },
+      },
+    });
+    const result = await sendFcmToUser(USER_ID, { title: "t", body: "b" }, { onlyToken: "tok" });
+    expect(result.thisDevice).toEqual({ status: "failed", error: "SENDER_ID_MISMATCH" });
+    expect(PushSubscription.deleteOne).not.toHaveBeenCalled();
+  });
+
+  it("prunes and reports a dead token flagged only via details.errorCode", async () => {
+    (PushSubscription.find as any).mockReturnValue({ lean: () => Promise.resolve([{ _id: "dead", fcmToken: "tok" }]) });
+    (PushSubscription.deleteOne as any).mockResolvedValue({});
+    mockFetch({ sendResponse: { ok: false, json: { error: { status: "INVALID_ARGUMENT", details: [{ errorCode: "UNREGISTERED" }] } } } });
+    const result = await sendFcmToUser(USER_ID, { title: "t", body: "b" }, { onlyToken: "tok" });
+    expect(PushSubscription.deleteOne).toHaveBeenCalledWith({ _id: "dead" });
+    expect(result.thisDevice).toEqual({ status: "pruned", error: "UNREGISTERED" });
+  });
+
+  it("an untargeted send still goes to every device on the account (phone AND tablet)", async () => {
+    (PushSubscription.find as any).mockReturnValue({
+      lean: () => Promise.resolve([{ _id: "phone", fcmToken: "p" }, { _id: "tab", fcmToken: "t" }]),
+    });
+    const fetchMock = mockFetch({});
+    const result = await sendFcmToUser(USER_ID, { title: "t", body: "b" });
+    expect(sendCalls(fetchMock).map(([, o]) => JSON.parse(o.body).message.token)).toEqual(["p", "t"]);
+    expect(result.thisDevice).toBeUndefined();
+    expect((PushSubscription.find as any).mock.calls[0][0].fcmToken).toEqual({ $exists: true });
+  });
+});
+
 describe("parseServiceAccount", () => {
   const key = "-----BEGIN PRIVATE KEY-----\nABC\nDEF\n-----END PRIVATE KEY-----\n";
   const account = { project_id: "p", client_email: "e@p.iam.gserviceaccount.com", private_key: key };

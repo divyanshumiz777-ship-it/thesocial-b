@@ -25,7 +25,8 @@ export interface INotification extends Document {
     | "muted"
     | "appeal_resolved"
     | "tip_received"
-    | "crush_matched";
+    | "crush_matched"
+    | "support_reply";
   title: string;
   message: string;
   metadata?: {
@@ -84,6 +85,9 @@ const NotificationSchema = new Schema<INotification>(
         "appeal_resolved",
         "tip_received",
         "crush_matched",
+        // A support ticket got an admin reply or a status change
+        // (supportController.ts). Generic text only.
+        "support_reply",
       ],
       required: true,
       index: true,

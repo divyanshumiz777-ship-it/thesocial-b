@@ -148,6 +148,18 @@ async function getAccessToken(account: ServiceAccount): Promise<string> {
   return data.access_token;
 }
 
+/** What happened to ONE device's registration during a targeted send. */
+export interface FcmDeviceOutcome {
+  /**
+   * sent: FCM accepted it. not_registered: this token isn't on the account
+   * (never registered, or removed). pruned: FCM said the token is dead and
+   * the row was removed. failed: FCM refused it for another reason.
+   */
+  status: "sent" | "not_registered" | "pruned" | "failed";
+  /** FCM's error code (e.g. SENDER_ID_MISMATCH, UNREGISTERED) — never a token. */
+  error?: string;
+}
+
 export interface FcmSendResult {
   configured: FcmConfigStatus;
   devices: number;
@@ -155,14 +167,41 @@ export interface FcmSendResult {
   /** Dead tokens (app uninstalled / token replaced) removed during this send. */
   pruned: number;
   failed: number;
+  /** Only for a send targeted at one device (`onlyToken`). */
+  thisDevice?: FcmDeviceOutcome;
+}
+
+/**
+ * FCM v1's most specific error code: `details[].errorCode` (UNREGISTERED,
+ * SENDER_ID_MISMATCH, QUOTA_EXCEEDED, ...) when present, else the generic
+ * `error.status` (NOT_FOUND, PERMISSION_DENIED, INVALID_ARGUMENT, ...).
+ */
+export function fcmErrorCode(errBody: any): string | undefined {
+  const details: unknown = errBody?.error?.details;
+  if (Array.isArray(details)) {
+    for (const d of details) {
+      if (d && typeof d.errorCode === "string") return d.errorCode;
+    }
+  }
+  return typeof errBody?.error?.status === "string" ? errBody.error.status : undefined;
 }
 
 // Fire-and-forget from notificationController.createNotification, same as
 // sendPushToUser — a dispatch failure (or the feature being unconfigured)
 // never blocks or fails notification creation. Never throws; the result is
 // for the "send a test notification" check.
-export async function sendFcmToUser(userId: string, payload: PushPayload): Promise<FcmSendResult> {
+//
+// `onlyToken` targets one device (the Settings test from that device). The
+// test used to go to every device on the account and report "sent" if ANY
+// of them accepted it — so on a tablet that was never registered, the
+// phone's delivery made the tablet's test say "Sent" while nothing arrived.
+export async function sendFcmToUser(
+  userId: string,
+  payload: PushPayload,
+  opts?: { onlyToken?: string },
+): Promise<FcmSendResult> {
   const result: FcmSendResult = { configured: fcmConfigStatus(), devices: 0, sent: 0, pruned: 0, failed: 0 };
+  const onlyToken = opts?.onlyToken;
   const account = getServiceAccount();
   if (!account) return result;
 
@@ -170,9 +209,10 @@ export async function sendFcmToUser(userId: string, payload: PushPayload): Promi
     const subscriptions = await PushSubscription.find({
       user: userId,
       platform: { $ne: "web" },
-      fcmToken: { $exists: true },
+      fcmToken: onlyToken ? onlyToken : { $exists: true },
     }).lean();
     result.devices = subscriptions.length;
+    if (onlyToken && subscriptions.length === 0) result.thisDevice = { status: "not_registered" };
     if (subscriptions.length === 0) return result;
 
     const accessToken = await getAccessToken(account);
@@ -221,21 +261,26 @@ export async function sendFcmToUser(userId: string, payload: PushPayload): Promi
 
         if (res.ok) {
           result.sent += 1;
+          if (onlyToken) result.thisDevice = { status: "sent" };
           return;
         }
         const errBody: any = await res.json().catch(() => ({}));
+        const code = fcmErrorCode(errBody);
         // FCM v1's documented signal that a token is dead (app
         // uninstalled, token rotated) — same pruning webPush.ts does for a
         // 404/410 Web Push response.
-        if (errBody?.error?.status === "UNREGISTERED" || errBody?.error?.status === "NOT_FOUND") {
+        if (errBody?.error?.status === "UNREGISTERED" || errBody?.error?.status === "NOT_FOUND" || code === "UNREGISTERED") {
           await PushSubscription.deleteOne({ _id: sub._id }).catch(() => {});
           result.pruned += 1;
+          if (onlyToken) result.thisDevice = { status: "pruned", error: code };
         } else {
           result.failed += 1;
-          console.error("FCM send failed for subscription", sub._id, res.status, errBody?.error?.status);
+          if (onlyToken) result.thisDevice = { status: "failed", error: code ?? `HTTP_${res.status}` };
+          console.error("FCM send failed for subscription", sub._id, res.status, code);
         }
       } catch (err) {
         result.failed += 1;
+        if (onlyToken) result.thisDevice = { status: "failed", error: "NETWORK" };
         console.error("FCM send failed for subscription", sub._id, err);
       }
     }),
@@ -243,6 +288,7 @@ export async function sendFcmToUser(userId: string, payload: PushPayload): Promi
   } catch (err) {
     // Credentials rejected, Mongo down, ... — reported, never thrown.
     result.failed = Math.max(result.failed, result.devices || 1);
+    if (onlyToken && !result.thisDevice) result.thisDevice = { status: "failed", error: "SERVER_CREDENTIAL" };
     console.error("FCM send failed:", err);
   }
   return result;

@@ -19,15 +19,34 @@ export const getPushConfig = async (c: Context) => {
  * getting notifications" can be answered from the app itself: server not
  * set up, no phone registered, sent, or the phone's registration was dead.
  */
+//
+// With `{ fcmToken }` in the body (the app sends its own token) only THAT
+// device is pushed to and `thisDevice` says what happened to it; the
+// account-wide answer let a phone's delivery stand in for an unregistered
+// tablet. `accountDevices` is how many devices the account has in total.
 export const sendTestPush = async (c: Context) => {
   const user = c.get("user");
-  const result = await sendFcmToUser(user.id, {
+  const body = await c.req.json().catch(() => ({}));
+  const rawToken = (body as { fcmToken?: unknown })?.fcmToken;
+  const onlyToken =
+    typeof rawToken === "string" && rawToken.length > 0 && rawToken.length <= 4096 ? rawToken : undefined;
+  const payload = {
     title: "TheSocial",
-    body: "Test notification — notifications are working on this phone.",
+    body: "Test notification — notifications are working on this device.",
     actionUrl: "/",
     ttlSeconds: 300,
-  });
-  return c.json(result);
+  };
+  if (!onlyToken) {
+    return c.json(await sendFcmToUser(user.id, payload));
+  }
+  const result = await sendFcmToUser(user.id, payload, { onlyToken });
+  // After the send, so a row it just pruned isn't counted.
+  const accountDevices = await PushSubscription.countDocuments({
+    user: user.id,
+    platform: { $ne: "web" },
+    fcmToken: { $exists: true },
+  }).catch(() => null);
+  return c.json({ ...result, accountDevices });
 };
 
 export const subscribePush = async (c: Context) => {

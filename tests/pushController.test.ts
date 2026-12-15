@@ -1,11 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("../src/models/PushSubscription.ts", () => ({
-  PushSubscription: { findOneAndUpdate: vi.fn(), find: vi.fn(), deleteMany: vi.fn() },
+  PushSubscription: { findOneAndUpdate: vi.fn(), find: vi.fn(), deleteMany: vi.fn(), countDocuments: vi.fn() },
 }));
 
 import { PushSubscription } from "../src/models/PushSubscription.ts";
-import { registerDeviceToken } from "../src/controllers/pushController.ts";
+import { registerDeviceToken, sendTestPush } from "../src/controllers/pushController.ts";
 import { isFcmEnabled, sendFcmToUser } from "../src/lib/fcmPush.ts";
 
 const USER_ID = "507f1f77bcf86cd799439001";
@@ -70,6 +70,46 @@ describe("registerDeviceToken", () => {
 
     expect(calls[0].status).toBe(400);
     expect(PushSubscription.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+});
+
+describe("registerDeviceToken — a second device on the same account", () => {
+  it("never removes the account's OTHER devices (phone + tablet both keep their rows)", async () => {
+    (PushSubscription.findOneAndUpdate as any).mockResolvedValue({});
+    const { c } = mockContext({ body: { fcmToken: "tablet-token", platform: "android" } });
+    await registerDeviceToken(c);
+    // Only the same token under a different account is removed — never
+    // rows of this user, and nothing keyed on user-agent/device model.
+    expect(PushSubscription.deleteMany).toHaveBeenCalledTimes(1);
+    expect(PushSubscription.deleteMany).toHaveBeenCalledWith({ fcmToken: "tablet-token", user: { $ne: USER_ID } });
+  });
+});
+
+describe("sendTestPush", () => {
+  it("without a token: the old account-wide shape (no accountDevices, FCM unconfigured here)", async () => {
+    const { c, calls } = mockContext({ body: {} });
+    await sendTestPush(c);
+    expect(calls[0].body).toMatchObject({ configured: "missing", devices: 0 });
+    expect(calls[0].body.accountDevices).toBeUndefined();
+    expect(PushSubscription.countDocuments).not.toHaveBeenCalled();
+  });
+
+  it("with this device's token: reports accountDevices alongside the targeted result", async () => {
+    (PushSubscription.countDocuments as any).mockResolvedValue(2);
+    const { c, calls } = mockContext({ body: { fcmToken: "tablet-token" } });
+    await sendTestPush(c);
+    expect(calls[0].body).toMatchObject({ configured: "missing", accountDevices: 2 });
+    expect(PushSubscription.countDocuments).toHaveBeenCalledWith({
+      user: USER_ID,
+      platform: { $ne: "web" },
+      fcmToken: { $exists: true },
+    });
+  });
+
+  it("ignores a non-string or oversized token", async () => {
+    const { c, calls } = mockContext({ body: { fcmToken: "x".repeat(5000) } });
+    await sendTestPush(c);
+    expect(calls[0].body.accountDevices).toBeUndefined();
   });
 });
 

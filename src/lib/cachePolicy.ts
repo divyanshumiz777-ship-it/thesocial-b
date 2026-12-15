@@ -92,6 +92,9 @@ export const CACHE_SKIP_PATH_PREFIXES: readonly string[] = [
   // /reels/user/:id matched the "/user/" TTL rule, so a creator's grid was
   // frozen for 10 MINUTES: a just-uploaded reel missing, a deleted one still
   // there and still playable, with a comment on it "succeeding".
+  "/api/v1/support", // help & feedback tickets: a user must see a ticket
+  // they just filed and the team's reply the moment it lands
+  "/api/v1/admin/support", // the admin ticket queue — same, from the other side
   "/api/v1/message/pinned", // same bug class: togglePinMessage emits
   // "message:pinned" over the socket, but every listener (including the
   // pinning user's own client) reacts to it by re-fetching this exact

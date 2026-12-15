@@ -43,6 +43,7 @@ import accountRoutes from "./routes/accountRoutes.ts";
 import pushRoutes from "./routes/pushRoutes.ts";
 import paymentRoutes from "./routes/paymentRoutes.ts";
 import { voiceSessionRouter } from "./routes/voiceSessionRoutes.ts";
+import supportRoutes from "./routes/supportRoutes.ts";
 import { getIoInstance } from "./config/socket.ts";
 import { rateLimit } from "./middleware/rateLimit.ts";
 
@@ -205,5 +206,6 @@ app.route("/api/v1/account", accountRoutes);
 app.post("/api/v1/client-errors", reportClientError);
 app.route("/api/v1/payments", paymentRoutes);
 app.route("/api/v1/voice", voiceSessionRouter);
+app.route("/api/v1/support", supportRoutes);
 
 export default app;

@@ -115,6 +115,45 @@ export function extractIp(c: Context): string {
   return "unknown";
 }
 
+/**
+ * Per-key sliding-window check on the same Redis script as the middleware
+ * below — for limits keyed by something other than IP + path (e.g. "5 support
+ * tickets per user per hour"). Returns true when the request is allowed.
+ * Fails open (allowed) on a Redis error or timeout, same as the middleware.
+ */
+// Same window logic, but the set member is ARGV[3] (unique per hit) so two
+// hits in the same millisecond both count.
+const KEYED_WINDOW_SCRIPT = `
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+redis.call('ZADD', key, now, ARGV[3])
+redis.call('ZREMRANGEBYSCORE', key, 0, now - window)
+local count = redis.call('ZCARD', key)
+redis.call('EXPIRE', key, math.ceil(window / 1000))
+return count
+`;
+
+export async function consumeRateLimit(key: string, windowMs: number, max: number): Promise<boolean> {
+  try {
+    const now = Date.now();
+    const count = (await withTimeout(
+      redis.eval(
+        KEYED_WINDOW_SCRIPT,
+        1,
+        `rl:${key}`,
+        now.toString(),
+        windowMs.toString(),
+        `${now}-${Math.random().toString(36).slice(2, 10)}`,
+      ),
+      REDIS_TIMEOUT_MS,
+    )) as number;
+    return count <= max;
+  } catch {
+    return true;
+  }
+}
+
 export const rateLimit = async (c: Context, next: Next) => {
   const ip = extractIp(c);
   const path = new URL(c.req.url).pathname;

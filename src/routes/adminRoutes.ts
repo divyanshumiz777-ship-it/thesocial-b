@@ -17,6 +17,12 @@ import {
   getAdminAiReports,
   resolveAiReport,
 } from "../controllers/adminController.ts";
+import {
+  adminListTickets,
+  adminGetTicket,
+  adminUpdateTicket,
+  adminReplyToTicket,
+} from "../controllers/supportController.ts";
 
 const adminRouter = new Hono();
 
@@ -37,5 +43,10 @@ adminRouter.patch("/appeals/:appealId/resolve", resolveAppeal);
 adminRouter.get("/system-health", getSystemHealthSnapshot);
 adminRouter.get("/system-health/series", getSystemHealthSeries);
 adminRouter.get("/system-health/dependencies", getSystemHealthDependencies);
+// Help & feedback tickets (supportController.ts); every write is audit-logged.
+adminRouter.get("/support/tickets", adminListTickets);
+adminRouter.get("/support/tickets/:id", adminGetTicket);
+adminRouter.patch("/support/tickets/:id", adminUpdateTicket);
+adminRouter.post("/support/tickets/:id/reply", adminReplyToTicket);
 
 export { adminRouter };
