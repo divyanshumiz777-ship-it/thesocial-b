@@ -268,7 +268,7 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
     const w = localWaits.get(socket.id);
     if (w) {
       clearLocalWait(socket.id);
-      await dequeue(redis, userId, w.entry.mode, w.entry.tags).catch(() => undefined);
+      await dequeue(redis, userId, w.entry.mode, w.entry.tags, socket.id).catch(() => undefined);
     }
     const current = await redis.get(openKeys.userSession(userId));
     if (current) {
@@ -280,6 +280,11 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
   async function join(mode: OpenMode, tags: string[]): Promise<void> {
     const entry: WaitingEntry = { userId, mode, tags, socketId: socket.id, joinedAt: Date.now() };
     await enqueue(redis, entry, tags.length === 0);
+    for (const [oldId, oldWait] of localWaits) {
+      if (oldId === socket.id || oldWait.entry.userId !== userId) continue;
+      clearLocalWait(oldId);
+      io.to(oldId).emit(E.OPEN_ERROR, { code: "MOVED", message: "Open Chat is searching on your other device." });
+    }
     const wait: LocalWait = { entry, inGeneral: tags.length === 0, busy: false };
     localWaits.set(socket.id, wait);
     if (!wait.inGeneral) {

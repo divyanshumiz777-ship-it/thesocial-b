@@ -123,7 +123,10 @@ export const registerDeviceToken = async (c: Context) => {
     await PushSubscription.findOneAndUpdate(
       { user: user.id, fcmToken },
       {
-        $set: { platform, userAgent: c.req.header("user-agent") },
+        $set: {
+          platform,
+          backgroundDelivery: platform === "android" && (body as { backgroundDelivery?: unknown }).backgroundDelivery === true,
+          quickReply: platform === "android" && (body as { quickReply?: unknown }).quickReply === true, userAgent: c.req.header("user-agent") },
         $setOnInsert: { user: user.id, fcmToken },
       },
       { upsert: true, new: true, setDefaultsOnInsert: true },

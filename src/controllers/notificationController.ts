@@ -104,6 +104,8 @@ export const createNotification = async (data: {
       body: "You have a new notification.",
       actionUrl: data.actionUrl,
       notificationId: notification._id.toString(),
+      ...(!data.metadata?.lockedChat && ["dm_message", "group_message"].includes(data.type)
+        ? { quickReply: true } : {}),
       // A ring that arrives after the call is over is just confusing.
       ...(data.type === "incoming_call" ? { ttlSeconds: 60 } : {}),
       // Message pushes say which chat they're for, so a phone with the app
@@ -125,7 +127,7 @@ export const createNotification = async (data: {
 };
 
 export const getNotifications = async (
-  c: Context<{ Variables: { user: UserPayload } }>
+  c: Context<{ Variables: { user: UserPayload; io?: Server } }>
 ) => {
   const user = c.get("user");
   const page = parseInt(c.req.query("page") || "1", 10);
@@ -170,7 +172,7 @@ export const getNotifications = async (
 };
 
 export const getUnreadCount = async (
-  c: Context<{ Variables: { user: UserPayload } }>
+  c: Context<{ Variables: { user: UserPayload; io?: Server } }>
 ) => {
   const user = c.get("user");
 
@@ -188,7 +190,7 @@ export const getUnreadCount = async (
 };
 
 export const markAsRead = async (
-  c: Context<{ Variables: { user: UserPayload } }>
+  c: Context<{ Variables: { user: UserPayload; io?: Server } }>
 ) => {
   const user = c.get("user");
   const { notificationId } = c.req.param();
@@ -208,6 +210,7 @@ export const markAsRead = async (
       return c.json({ error: "Notification not found" }, 404);
     }
 
+    c.get("io")?.to(String(user.id)).emit("notification:read");
     return c.json({ notification }, 200);
   } catch (error) {
     console.error("Error marking notification as read:", error);
@@ -216,7 +219,7 @@ export const markAsRead = async (
 };
 
 export const markAllAsRead = async (
-  c: Context<{ Variables: { user: UserPayload } }>
+  c: Context<{ Variables: { user: UserPayload; io?: Server } }>
 ) => {
   const user = c.get("user");
 
@@ -226,6 +229,7 @@ export const markAllAsRead = async (
       { read: true }
     );
 
+    c.get("io")?.to(String(user.id)).emit("notification:read");
     return c.json({ message: "All notifications marked as read" }, 200);
   } catch (error) {
     console.error("Error marking all notifications as read:", error);
@@ -234,7 +238,7 @@ export const markAllAsRead = async (
 };
 
 export const deleteNotification = async (
-  c: Context<{ Variables: { user: UserPayload } }>
+  c: Context<{ Variables: { user: UserPayload; io?: Server } }>
 ) => {
   const user = c.get("user");
   const { notificationId } = c.req.param();
@@ -261,7 +265,7 @@ export const deleteNotification = async (
 };
 
 export const deleteAllRead = async (
-  c: Context<{ Variables: { user: UserPayload } }>
+  c: Context<{ Variables: { user: UserPayload; io?: Server } }>
 ) => {
   const user = c.get("user");
 
@@ -313,3 +317,23 @@ export const notifyInBackground = (
     })
     .catch((error) => console.error("Background notification failed:", error));
 };
+
+/** Only call after the conversation membership or message access check. */
+export async function syncReadNotifications(
+  recipient: string, io: Server | undefined,
+  target: { conversationId: string; through: Date } | { messageIds: string[] },
+) {
+  if ("messageIds" in target && !target.messageIds.length) return;
+  try {
+    const result = await Notification.updateMany({
+      recipient, read: false,
+      ...("conversationId" in target
+        ? { type: "dm_message", "metadata.conversationId": target.conversationId, createdAt: { $lte: target.through } }
+        : { type: { $in: ["dm_message", "group_message", "message_mention"] },
+            "metadata.messageId": { $in: target.messageIds } }),
+    }, { $set: { read: true } });
+    if (result.modifiedCount) io?.to(String(recipient)).emit("notification:read");
+  } catch {
+    console.warn("Notification read sync unavailable");
+  }
+}

@@ -1,3 +1,4 @@
+import { syncReadNotifications } from "./notificationController.ts";
 /**
  * featureController.ts — BACKEND FIX
  *
@@ -334,6 +335,7 @@ export const markMessagesAsRead = async (c: Context) => {
       User.findById(userId).select("name profilePic"),
     ]);
     const messages = candidates.filter((_, i) => authorizationChecks[i]);
+    await syncReadNotifications(userId, io, { messageIds: messages.map(m => String(m._id)) });
 
     const readAt = new Date();
     const readReceipt = {

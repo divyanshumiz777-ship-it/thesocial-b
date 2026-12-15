@@ -198,17 +198,19 @@ export function fcmErrorCode(errBody: any): string | undefined {
 export async function sendFcmToUser(
   userId: string,
   payload: PushPayload,
-  opts?: { onlyToken?: string },
+  opts?: { onlyToken?: string; deliveryOnly?: boolean },
 ): Promise<FcmSendResult> {
   const result: FcmSendResult = { configured: fcmConfigStatus(), devices: 0, sent: 0, pruned: 0, failed: 0 };
   const onlyToken = opts?.onlyToken;
+  const silent = opts?.deliveryOnly === true;
+  if (silent && !payload.deliveryAck) return result;
   const account = getServiceAccount();
   if (!account) return result;
 
   try {
     const subscriptions = await PushSubscription.find({
       user: userId,
-      platform: { $ne: "web" },
+      ...(silent ? { platform: "android", backgroundDelivery: true } : { platform: { $ne: "web" } }),
       fcmToken: onlyToken ? onlyToken : { $exists: true },
     }).lean();
     result.devices = subscriptions.length;
@@ -223,6 +225,11 @@ export async function sendFcmToUser(
 
     await Promise.all(
     subscriptions.map(async (sub) => {
+      // Android auto-rendered pushes cannot attach RemoteInput. Only updated
+      // clients that explicitly registered support receive a data-only message.
+      const inline = sub.platform === "android" && sub.quickReply && payload.quickReply && payload.notificationId;
+      const background = sub.platform === "android" && sub.backgroundDelivery && payload.deliveryAck && payload.notificationId;
+      const dataOnly = silent || inline || background;
       try {
         const res = await fetch(
           `https://fcm.googleapis.com/v1/projects/${account.project_id}/messages:send`,
@@ -235,8 +242,10 @@ export async function sendFcmToUser(
             body: JSON.stringify({
               message: {
                 token: sub.fcmToken,
-                notification: { title: payload.title, body: payload.body },
+                notification: dataOnly ? undefined : { title: payload.title, body: payload.body },
                 data: {
+                  ...(background ? { messageAlert: "1" } : {}),
+                  ...(inline ? { quickReply: "1" } : {}),
                   ...(payload.actionUrl ? { actionUrl: payload.actionUrl } : {}),
                   ...(payload.notificationId ? { notificationId: payload.notificationId } : {}),
                   ...(payload.deliveryAck?.conversationId
@@ -245,10 +254,10 @@ export async function sendFcmToUser(
                   ...(payload.deliveryAck?.groupId ? { ackGroupId: payload.deliveryAck.groupId } : {}),
                 },
                 android: {
-                  priority: "high" as const,
+                  priority: silent ? "normal" : "high",
                   ...(ttl ? { ttl } : {}),
                   // Sound + vibration, shown even when the app is closed.
-                  notification: {
+                  notification: dataOnly ? undefined : {
                     sound: "default",
                     default_vibrate_timings: true,
                     notification_priority: "PRIORITY_HIGH",
@@ -292,4 +301,10 @@ export async function sendFcmToUser(
     console.error("FCM send failed:", err);
   }
   return result;
+}
+
+// A muted conversation can still be delivered. No alert, preview or read
+// receipt is generated, and older installations never receive this payload.
+export function requestSilentDelivery(userId: string, target: { conversationId: string } | { groupId: string }) {
+  return sendFcmToUser(userId, { title: "", body: "", deliveryAck: target }, { deliveryOnly: true });
 }

@@ -70,6 +70,55 @@ function sendCalls(fetchMock: ReturnType<typeof vi.fn>) {
 }
 
 describe("sendFcmToUser", () => {
+  it("wakes an updated Android client for locked messages without enabling reply", async () => {
+    (PushSubscription.find as any).mockReturnValue({
+      lean: async () => [{ platform: "android", backgroundDelivery: true, fcmToken: "locked" }],
+    });
+    const fetchMock = mockFetch({});
+    await sendFcmToUser(USER_ID, { title: "Private", body: "Private", notificationId: "n2",
+      deliveryAck: { conversationId: "c1" } });
+    const { message } = JSON.parse(sendCalls(fetchMock)[0][1].body);
+    expect(message.notification).toBeUndefined();
+    expect(message.android).toEqual({ priority: "high" });
+    expect(message.data).toEqual({ ackConversationId: "c1", messageAlert: "1", notificationId: "n2" });
+  });
+
+  it("sends no visible notification when requesting a muted group receipt", async () => {
+    (PushSubscription.find as any).mockReturnValue({
+      lean: async () => [{ platform: "android", backgroundDelivery: true, fcmToken: "muted" }],
+    });
+    const fetchMock = mockFetch({});
+    await sendFcmToUser(USER_ID, { title:"", body:"", deliveryAck:{ groupId:"g1" } }, { deliveryOnly: true });
+    expect(PushSubscription.find).toHaveBeenCalledWith(expect.objectContaining({platform:"android", backgroundDelivery:true}));
+    const { message } = JSON.parse(sendCalls(fetchMock)[0][1].body);
+    expect(message.notification).toBeUndefined();
+    expect(message.android).toEqual({ priority: "normal" });
+    expect(message.data).toEqual({ ackGroupId: "g1" });
+  });
+
+  it("sends data-only replies exclusively to compatible Android installs", async () => {
+    (PushSubscription.find as any).mockReturnValue({
+      lean: async () => [
+        { fcmToken: "new", platform: "android", quickReply: true },
+        { fcmToken: "old", platform: "android" },
+        { fcmToken: "ios", platform: "ios", quickReply: true },
+      ],
+    });
+    const fetchMock = mockFetch({});
+    await sendFcmToUser(USER_ID, { title: "App", body: "Notification", notificationId: "n1", quickReply: true });
+    for (const [, opts] of sendCalls(fetchMock)) {
+      const { message } = JSON.parse(opts.body);
+      if (message.token === "new") {
+        expect(message.data.quickReply).toBe("1");
+        expect(message.notification).toBeUndefined();
+        expect(message.android.notification).toBeUndefined();
+      } else {
+        expect(message.data.quickReply).toBeUndefined();
+        expect(message.notification.title).toBe("App");
+      }
+    }
+    expect(sendCalls(fetchMock)).toHaveLength(3);
+  });
   it("does nothing when the user has no android/ios subscriptions", async () => {
     (PushSubscription.find as any).mockReturnValue({ lean: () => Promise.resolve([]) });
     const fetchMock = mockFetch({});

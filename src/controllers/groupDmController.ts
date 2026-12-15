@@ -1,3 +1,4 @@
+import { requestSilentDelivery } from "../lib/fcmPush.ts";
 ﻿import { Context, Hono } from "hono";
 import { markGroupDeliveredToOnline } from "../lib/dmDelivery.ts";
 import { loadChatLock, listScope, LOCKED_CHAT_NOTIFICATION } from "../lib/chatLock.ts";
@@ -1245,7 +1246,10 @@ export const sendMessage = async (c: Context) => {
           recipients.map(async (recipient) => {
             const level =
               (recipient as any).settings?.notifications?.level || "all";
-            if (level === "none") return;
+            if (level === "none") {
+              await requestSilentDelivery(recipient._id.toString(), { groupId });
+              return;
+            }
             // A group this member locked: no group name, sender or preview.
             const locked = ((recipient as any).chatLock?.groups ?? []).some(
               (g: any) => g?.toString() === groupId

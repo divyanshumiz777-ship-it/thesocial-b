@@ -51,6 +51,17 @@ afterAll(async () => {
 });
 
 describe("open chat matchmaking (local Redis)", () => {
+  it("a stale laptop cannot claim a match or remove a newer phone wait", async ctx => {
+    if (!available) ctx.skip();
+    const a = uid(), b = uid();
+    await enqueue(redis, { ...entry(a), socketId: "phone" }, false);
+    await enqueue(redis, entry(b), false);
+    expect(await findAndClaimPartner(redis, entry(a), false, always)).toBeNull();
+    await dequeue(redis, a, "text", [tag], entry(a).socketId);
+    expect((await getWaiting(redis, a))?.socketId).toBe("phone");
+    expect(await findAndClaimPartner(redis, entry(b), false, always)).not.toBeNull();
+  });
+
   it("pairs two users waiting on the same tag and removes both from waiting", async (ctx) => {
     if (!available) ctx.skip();
     const a = uid();

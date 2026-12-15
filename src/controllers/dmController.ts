@@ -1,3 +1,4 @@
+import { requestSilentDelivery } from "../lib/fcmPush.ts";
 import { getPublicWebUrl } from "../lib/corsOrigins.ts";
 import { Context } from "hono";
 import { checkMatchAttachmentPolicy, isMatchChat, type MatchConversation } from "../lib/crush/matchMedia.ts";
@@ -17,7 +18,7 @@ import { deferFailure } from "../lib/deferFailure.ts";
 import { isAcceptableClientAttachment } from "../lib/cloudinary.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
 import { isValidChatTheme } from "../constants/chatThemes.ts";
-import { createNotification, sendNotificationViaSocket } from "./notificationController.ts";
+import { createNotification, sendNotificationViaSocket, syncReadNotifications } from "./notificationController.ts";
 import { markDmDeliveredIfOnline, recordDmDelivered, NOTHING_READ } from "../lib/dmDelivery.ts";
 import { LOCKED_CHAT_NOTIFICATION } from "../lib/chatLock.ts";
 
@@ -395,6 +396,8 @@ export const createDm = async (c: Context) => {
       }).then((notification) => {
         if (notification && io) sendNotificationViaSocket(io, receiverId, notification);
       });
+    } else {
+      void requestSilentDelivery(receiverId, { conversationId: conversation._id.toString() });
     }
 
     // Deliberately NOT calling invalidateAfterDM here (unlike every other DM
@@ -1599,6 +1602,7 @@ export const markConversationRead = async (c: Context) => {
       { upsert: true, new: true }
     );
 
+    await syncReadNotifications(String(userId), io, { conversationId, through: now });
     if (io) {
       // Sync read state across this user's devices (the personal room).
       io.to(userId.toString()).emit("conversation:read", {

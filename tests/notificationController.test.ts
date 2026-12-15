@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("../src/models/User.ts", () => ({ default: { findById: vi.fn() } }));
-vi.mock("../src/models/Notification.ts", () => ({ default: { create: vi.fn() } }));
+vi.mock("../src/models/Notification.ts", () => ({ default: { create: vi.fn(), updateMany: vi.fn() } }));
 vi.mock("../src/lib/webPush.ts", () => ({ sendPushToUser: vi.fn() }));
 vi.mock("../src/lib/fcmPush.ts", () => ({ sendFcmToUser: vi.fn() }));
 
@@ -11,6 +11,7 @@ import User from "../src/models/User.ts";
 import Notification from "../src/models/Notification.ts";
 import {
   createNotification,
+  syncReadNotifications,
   notifyInBackground,
 } from "../src/controllers/notificationController.ts";
 
@@ -185,4 +186,18 @@ describe("notifyInBackground", () => {
 
     expect(emitted).toEqual([]);
   });
+});
+
+it("clears only this recipient's DM alerts through the read timestamp", async () => {
+  const emit = vi.fn();
+  const io = { to: vi.fn(() => ({emit})) };
+  const through = new Date();
+  (Notification.updateMany as any).mockResolvedValue({modifiedCount: 2});
+  await syncReadNotifications(RECIPIENT, io as any, { conversationId: "abc", through });
+  expect(Notification.updateMany).toHaveBeenCalledWith({
+    recipient: RECIPIENT, read: false, type: "dm_message", "metadata.conversationId": "abc",
+    createdAt: { $lte: through },
+  }, { $set: { read: true } });
+  expect(io.to).toHaveBeenCalledWith(RECIPIENT);
+  expect(emit).toHaveBeenCalledWith("notification:read");
 });

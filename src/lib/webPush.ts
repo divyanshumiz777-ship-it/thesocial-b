@@ -29,6 +29,7 @@ export interface PushPayload {
    * the push reaches a phone whose app is closed (grey double tick). Carried
    * only in FCM's data part — never shown to the user.
    */
+  quickReply?: boolean;
   deliveryAck?: { conversationId?: string; groupId?: string };
 }
 

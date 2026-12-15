@@ -13,6 +13,9 @@ import { ANY_TAG, openKeys, WAITING_TTL_S, type OpenMode } from "./openKeys.ts";
  */
 
 const CLAIM_LUA = `
+if KEYS[1] == KEYS[2] then return nil end
+if ARGV[1] ~= '' and (redis.call('HGET', KEYS[1], 'socketId') ~= ARGV[1] or redis.call('HGET', KEYS[2], 'socketId') ~= ARGV[2]) then return nil end
+if redis.call('HGET', KEYS[1], 'mode') ~= redis.call('HGET', KEYS[2], 'mode') then return nil end
 if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('EXISTS', KEYS[2]) == 1 then
   local a = redis.call('HGETALL', KEYS[1])
   local b = redis.call('HGETALL', KEYS[2])
@@ -76,11 +79,16 @@ export async function refreshWaiting(redis: Redis, userId: string): Promise<bool
   return (await redis.expire(openKeys.waiting(userId), WAITING_TTL_S)) === 1;
 }
 
-export async function dequeue(redis: Redis, userId: string, mode: OpenMode, tags: string[]): Promise<void> {
-  const tx = redis.multi();
-  tx.del(openKeys.waiting(userId));
-  for (const tag of [...tags, ANY_TAG]) tx.lrem(openKeys.queue(mode, tag), 0, userId);
-  await tx.exec();
+export async function dequeue(redis: Redis, userId: string, mode: OpenMode, tags: string[], socketId = ""): Promise<void> {
+  // A delayed disconnect or match cleanup must not remove a newer device's wait.
+  const keys = [openKeys.waiting(userId), ...[...tags, ANY_TAG].map(t => openKeys.queue(mode, t))];
+  await redis.eval(`
+    local owner = redis.call('HGET', KEYS[1], 'socketId')
+    if owner and ARGV[2] ~= '' and owner ~= ARGV[2] then return 0 end
+    redis.call('DEL', KEYS[1])
+    for i = 2, #KEYS do redis.call('LREM', KEYS[i], 0, ARGV[1]) end
+    return 1
+  `, keys.length, ...keys, userId, socketId);
 }
 
 export async function getWaiting(redis: Redis, userId: string): Promise<WaitingEntry | null> {
@@ -93,8 +101,9 @@ export async function claimPair(
   redis: Redis,
   a: string,
   b: string,
+  socketA = "", socketB = "",
 ): Promise<[WaitingEntry, WaitingEntry] | null> {
-  const res = (await redis.eval(CLAIM_LUA, 2, openKeys.waiting(a), openKeys.waiting(b))) as [string[], string[]] | null;
+  const res = (await redis.eval(CLAIM_LUA, 2, openKeys.waiting(a), openKeys.waiting(b), socketA, socketB)) as [string[], string[]] | null;
   if (!res) return null;
   const ea = hashToEntry(a, res[0]);
   const eb = hashToEntry(b, res[1]);
@@ -133,12 +142,12 @@ export async function findAndClaimPartner(
       }
       if (other.mode !== me.mode) continue;
       if (!(await opts.compatible(me, otherId))) continue;
-      const pair = await claimPair(redis, me.userId, otherId);
+      const pair = await claimPair(redis, me.userId, otherId, me.socketId, other.socketId);
       if (pair) {
         // Best-effort queue cleanup; stale ids are skipped anyway.
         await Promise.all([
-          dequeue(redis, me.userId, me.mode, me.tags),
-          dequeue(redis, otherId, other.mode, other.tags),
+          dequeue(redis, me.userId, me.mode, me.tags, me.socketId),
+          dequeue(redis, otherId, other.mode, other.tags, other.socketId),
         ]);
         return pair;
       }

@@ -19,6 +19,8 @@ export interface IPushSubscription extends Document {
     auth: string;
   };
   fcmToken?: string;
+  quickReply?: boolean;
+  backgroundDelivery?: boolean;
   userAgent?: string;
   createdAt: Date;
 }
@@ -35,6 +37,8 @@ const PushSubscriptionSchema = new Schema<IPushSubscription>({
     p256dh: { type: String, required: isWebPlatform },
     auth: { type: String, required: isWebPlatform },
   },
+  backgroundDelivery: { type: Boolean, default: false },
+  quickReply: { type: Boolean, default: false },
   fcmToken: { type: String, required: function (this: IPushSubscription) { return !isWebPlatform.call(this); } },
   userAgent: { type: String },
   createdAt: { type: Date, default: Date.now },
