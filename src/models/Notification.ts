@@ -15,7 +15,6 @@ export interface INotification extends Document {
     | "member_joined"
     | "member_left"
     | "follow"
-    | "voice_session_summary"
     | "missed_call"
     | "incoming_call"
     | "incoming_group_call"
@@ -74,7 +73,6 @@ const NotificationSchema = new Schema<INotification>(
         "member_joined",
         "member_left",
         "follow",
-        "voice_session_summary",
         "missed_call",
         "incoming_call",
         "incoming_group_call",

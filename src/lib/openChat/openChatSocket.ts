@@ -8,7 +8,7 @@ import { fetchIceServers } from "../../controllers/webrtcController.ts";
 import { PLATFORM_EVENTS as E } from "../../constants/platformEvents.ts";
 import { loadPlatformUser, userIsAdult } from "../../middleware/platformGuards.ts";
 import { normalizeInterests } from "../../controllers/collegeController.ts";
-import { addToGeneral, dequeue, enqueue, findAndClaimPartner, refreshWaiting, type WaitingEntry } from "./matchmaking.ts";
+import { getWaiting, dequeue, enqueue, findAndClaimPartner, refreshWaiting, type WaitingEntry } from "./matchmaking.ts";
 import {
   GENERAL_FALLBACK_MS,
   MAX_MESSAGE_LENGTH,
@@ -98,6 +98,7 @@ interface LocalWait {
   entry: WaitingEntry;
   fallbackTimer?: ReturnType<typeof setTimeout>;
   retryTimer?: ReturnType<typeof setInterval>;
+  offsets: Map<string, number>;
   inGeneral: boolean;
   busy: boolean;
 }
@@ -109,11 +110,6 @@ function clearLocalWait(socketId: string) {
   if (w.fallbackTimer) clearTimeout(w.fallbackTimer);
   if (w.retryTimer) clearInterval(w.retryTimer);
   localWaits.delete(socketId);
-}
-
-async function nicknameOf(userId: string): Promise<string> {
-  const u = (await User.findById(userId).select("nickname").lean()) as { nickname?: string } | null;
-  return u?.nickname?.trim() || "Stranger";
 }
 
 function parseTags(json: string | undefined): string[] {
@@ -167,24 +163,29 @@ async function startSession(io: Server, a: WaitingEntry, b: WaitingEntry): Promi
     startedAt: new Date(now),
   }).catch((err) => console.error("[open] session record failed:", (err as Error).message));
 
-  const [nickA, nickB, iceServers] = await Promise.all([
-    nicknameOf(a.userId),
-    nicknameOf(b.userId),
+  await sendMatch(io, sessionId, a, b);
+}
+
+async function sendMatch(io: Server, sessionId: string, a: WaitingEntry, b: WaitingEntry, only?: Side) {
+  const [users, iceServers] = await Promise.all([
+    User.find({ _id: { $in: [a.userId, b.userId] } }).select("nickname").lean(),
     a.mode === "video" ? fetchIceServers() : Promise.resolve([]),
   ]);
+  const nickname = (id: string) => users.find(u => String(u._id) === id)?.nickname?.trim() || "Stranger";
+  if (!(await redis.exists(openKeys.session(sessionId)))) return;
   // The user whose join found the match places the call.
-  io.to(a.socketId).emit(E.OPEN_MATCHED, {
+  if (only !== "B") io.to(a.socketId).emit(E.OPEN_MATCHED, {
     sessionId,
     mode: a.mode,
     role: "caller",
-    partner: { nickname: nickB, tags: b.tags },
+    partner: { nickname: nickname(b.userId), tags: b.tags },
     iceServers,
   });
-  io.to(b.socketId).emit(E.OPEN_MATCHED, {
+  if (only !== "A") io.to(b.socketId).emit(E.OPEN_MATCHED, {
     sessionId,
     mode: b.mode,
     role: "callee",
-    partner: { nickname: nickA, tags: a.tags },
+    partner: { nickname: nickname(a.userId), tags: a.tags },
     iceServers,
   });
 }
@@ -201,12 +202,17 @@ async function endSession(
   reason: string,
   extra: { reported?: boolean } = {},
 ): Promise<void> {
-  const deleted = await redis.del(openKeys.session(sessionId));
+  // One round trip. A delayed leave must never erase a newer pairing.
+  const deleted = await redis.eval(`
+    if redis.call('DEL', KEYS[1]) == 0 then return 0 end
+    for i = 2, 3 do
+      if redis.call('GET', KEYS[i]) == ARGV[1] then
+        redis.call('DEL', KEYS[i])
+      end
+    end
+    return 1
+  `, 3, openKeys.session(sessionId), openKeys.userSession(s.userA), openKeys.userSession(s.userB), sessionId);
   if (!deleted) return; // already ended elsewhere
-  for (const uid of [s.userA, s.userB]) {
-    const key = openKeys.userSession(uid);
-    if ((await redis.get(key)) === sessionId) await redis.del(key);
-  }
   const room = openKeys.room(sessionId);
   for (const side of ["A", "B"] as Side[]) {
     const socketId = side === "A" ? s.socketA : s.socketB;
@@ -232,17 +238,19 @@ async function tryMatch(io: Server, socketId: string): Promise<void> {
   if (!w || w.busy) return;
   w.busy = true;
   try {
-    if (!(await refreshWaiting(redis, w.entry.userId))) {
-      clearLocalWait(socketId);
+    const fallback = !w.inGeneral && Date.now() - w.entry.joinedAt >= GENERAL_FALLBACK_MS;
+    if (!(await refreshWaiting(redis, w.entry, fallback))) {
+      if (localWaits.get(socketId) === w) clearLocalWait(socketId);
       return;
     }
-    const pair = await findAndClaimPartner(redis, w.entry, w.inGeneral, { compatible });
+    if (localWaits.get(socketId) !== w) return;
+    if (fallback) w.inGeneral = true;
+    const pair = await findAndClaimPartner(redis, w.entry, w.inGeneral, { compatible, offsets: w.offsets });
     if (pair) await startSession(io, pair[0], pair[1]);
   } catch (err) {
     console.error("[open] matching failed:", (err as Error).message);
   } finally {
-    const still = localWaits.get(socketId);
-    if (still) still.busy = false;
+    w.busy = false;
   }
 }
 
@@ -277,22 +285,26 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
     }
   }
 
-  async function join(mode: OpenMode, tags: string[]): Promise<void> {
+  // A leave/disconnect can arrive while the async join guards are running.
+  let generation = 0;
+  async function join(mode: OpenMode, tags: string[], request: number): Promise<void> {
+    if (generation !== request) return;
     const entry: WaitingEntry = { userId, mode, tags, socketId: socket.id, joinedAt: Date.now() };
     await enqueue(redis, entry, tags.length === 0);
+    if (generation !== request) {
+      await dequeue(redis, userId, mode, tags, socket.id);
+      return;
+    }
     for (const [oldId, oldWait] of localWaits) {
       if (oldId === socket.id || oldWait.entry.userId !== userId) continue;
       clearLocalWait(oldId);
       io.to(oldId).emit(E.OPEN_ERROR, { code: "MOVED", message: "Open Chat is searching on your other device." });
     }
-    const wait: LocalWait = { entry, inGeneral: tags.length === 0, busy: false };
+    const wait: LocalWait = { entry, offsets: new Map(), inGeneral: tags.length === 0, busy: false };
     localWaits.set(socket.id, wait);
     if (!wait.inGeneral) {
       wait.fallbackTimer = setTimeout(() => {
-        const w = localWaits.get(socket.id);
-        if (!w) return;
-        w.inGeneral = true;
-        void addToGeneral(redis, userId, mode).then(() => tryMatch(io, socket.id));
+        if (localWaits.get(socket.id) === wait) void tryMatch(io, socket.id);
       }, GENERAL_FALLBACK_MS);
     }
     // Retry while waiting: someone compatible may have joined a queue this
@@ -302,8 +314,9 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
     await tryMatch(io, socket.id);
   }
 
-  socket.on(E.OPEN_JOIN, async (data: { mode?: unknown; tags?: unknown } | undefined, cb?: unknown) => {
+  socket.on(E.OPEN_JOIN, async (data: { mode?: unknown; tags?: unknown; resume?: unknown } | undefined, cb?: unknown) => {
     try {
+      const request = generation;
       const mode = data?.mode === "video" ? "video" : data?.mode === "text" ? "text" : null;
       if (!mode) return fail(cb, "BAD_REQUEST", "Choose text or video.");
       if (mode === "video" && !openVideoEnabled()) return fail(cb, "VIDEO_DISABLED", "Video chat is turned off right now.");
@@ -313,6 +326,28 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
       if (!u || (u.accountStatus ?? "active") !== "active") return fail(cb, "UNAUTHORIZED", "Sign in again.");
       if (!u.dob) return fail(cb, "DOB_REQUIRED", "Add your date of birth to use Open Chat.");
       if (!userIsAdult(u)) return fail(cb, "UNDER_18", "Open Chat is only for people 18 and over.");
+
+      // A searching web client may have missed the match or lost its Redis wait.
+      // Never restart a healthy queue (that would reset the general fallback).
+      if (data?.resume === true) {
+        const waiting = await getWaiting(redis, userId);
+        if (waiting && waiting.socketId !== socket.id) {
+          return fail(cb, "MOVED", "Open Chat is searching on your other device.");
+        }
+        if (waiting && localWaits.has(socket.id)) return ack(cb, { ok: true });
+        const current = await redis.get(openKeys.userSession(userId));
+        if (current) {
+          const mine = await mySession(current);
+          if (!mine) return fail(cb, "MOVED", "Open Chat is active on another device.");
+          const { s, side } = mine;
+          const participant = (key: Side): WaitingEntry => ({
+            userId: s[`user${key}`], socketId: s[`socket${key}`], mode: s.mode,
+            tags: parseTags(s[`tags${key}`]), joinedAt: Number(s.startedAt),
+          });
+          await sendMatch(io, current, participant("A"), participant("B"), side);
+          return ack(cb, { ok: true });
+        }
+      }
 
       const [sessions, reported] = await Promise.all([
         redis.get(openKeys.sessionCount(userId)),
@@ -325,8 +360,13 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
         return fail(cb, "COOLDOWN", "Open Chat is paused on your account for a while after recent reports.");
       }
 
-      await leaveEverything("partner_left");
-      await join(mode, tags);
+      if (generation !== request) return ack(cb, { ok: false, code: "CANCELLED" });
+      if (data?.resume === true) {
+        clearLocalWait(socket.id);
+      } else {
+        await leaveEverything("partner_left");
+      }
+      await join(mode, tags, request);
       ack(cb, { ok: true });
     } catch (err) {
       console.error("[open] join failed:", (err as Error).message);
@@ -335,12 +375,14 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
   });
 
   socket.on(E.OPEN_LEAVE, async (_data: unknown, cb?: unknown) => {
+    generation++;
     await leaveEverything("partner_left").catch(() => undefined);
     ack(cb, { ok: true });
   });
 
   socket.on(E.OPEN_NEXT, async (data: { sessionId?: unknown } | undefined, cb?: unknown) => {
     try {
+      const request = generation;
       const mine = await mySession(data?.sessionId);
       if (!mine) return ack(cb, { ok: false, code: "NO_SESSION" });
       await endSession(io, mine.id, mine.s, mine.side, "partner_left");
@@ -350,7 +392,7 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
       if (sessions >= MAX_SESSIONS_PER_HOUR) {
         return fail(cb, "RATE_LIMITED", "You've started a lot of chats. Take a short break and try again.");
       }
-      await join(mine.s.mode, tags);
+      await join(mine.s.mode, tags, request);
       ack(cb, { ok: true });
     } catch (err) {
       console.error("[open] next failed:", (err as Error).message);
@@ -470,6 +512,7 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
   }
 
   socket.on("disconnect", () => {
+    generation++;
     void leaveEverything("partner_left").catch(() => undefined);
   });
 }

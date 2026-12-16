@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("../src/models/User.ts", () => ({ default: { findById: vi.fn() } }));
-vi.mock("../src/models/Notification.ts", () => ({ default: { create: vi.fn(), updateMany: vi.fn() } }));
+vi.mock("../src/models/Notification.ts", () => ({ default: { find: vi.fn(), countDocuments: vi.fn(), create: vi.fn(), updateMany: vi.fn() } }));
 vi.mock("../src/lib/webPush.ts", () => ({ sendPushToUser: vi.fn() }));
 vi.mock("../src/lib/fcmPush.ts", () => ({ sendFcmToUser: vi.fn() }));
 
@@ -11,6 +11,8 @@ import User from "../src/models/User.ts";
 import Notification from "../src/models/Notification.ts";
 import {
   createNotification,
+  getNotifications,
+  getUnreadCount,
   syncReadNotifications,
   notifyInBackground,
 } from "../src/controllers/notificationController.ts";
@@ -42,7 +44,37 @@ beforeEach(() => {
   mockCreate();
 });
 
+it("excludes historical voice recaps from the inbox and both unread counts", async () => {
+  const query = {
+    populate: vi.fn().mockReturnThis(), sort: vi.fn().mockReturnThis(),
+    skip: vi.fn().mockReturnThis(), limit: vi.fn().mockReturnThis(), lean: async () => [],
+  };
+  vi.mocked(Notification.find).mockReturnValue(query as any);
+  const ctx = { get: () => ({ id: RECIPIENT }), req: { query: () => undefined }, json: vi.fn() };
+  await getNotifications(ctx as any);
+  await getUnreadCount(ctx as any);
+  const filter = { recipient: RECIPIENT, type: { $ne: "voice_session_summary" } };
+  expect(Notification.find).toHaveBeenCalledWith(filter);
+  expect(vi.mocked(Notification.countDocuments).mock.calls).toEqual([
+    [filter], [{ ...filter, read: false }], [{ ...filter, read: false }],
+  ]);
+});
+
 describe("createNotification", () => {
+  it.each(["dm_message", "group_message"])("keeps %s sender and preview inside the app", async type => {
+    mockUsers({ [SENDER]: { _id: SENDER, name: "Ada" }, [RECIPIENT]: { _id: RECIPIENT } });
+    const item = await createNotification({
+      recipient: RECIPIENT, sender: SENDER, type, title: "Ada", message: "Private preview",
+    });
+    expect(item).toMatchObject({ sender: { name: "Ada" }, message: "Private preview" });
+    for (const send of [sendPushToUser, sendFcmToUser]) {
+      expect(send).toHaveBeenCalledWith(RECIPIENT, {
+        title: "TheSocial", body: "You have a new notification.", notificationId: "notif1",
+        quickReply: true, actionUrl: undefined,
+      });
+    }
+  });
+
   it("returns the populated shape from the users read for the block check (no re-read)", async () => {
     mockUsers({
       [SENDER]: { _id: SENDER, name: "Sender", profilePic: "s.jpg", blockedUsers: [] },

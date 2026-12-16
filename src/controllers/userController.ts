@@ -227,7 +227,7 @@ import ServerMember from "../models/ServerMember.ts";
 import Follow from "../models/Follow.ts";
 import { Reel } from "../models/Reel.ts";
 import { canViewRelationships } from "./followController.ts";
-import { redactParticipant } from "../lib/dmFormatting.ts";
+import { peerReceipts, redactParticipant } from "../lib/dmFormatting.ts";
 import { ChangePasswordSchema } from "../lib/validators.ts";
 import { syncUserToAssistantIndex } from "../lib/chatServiceClient.ts";
 import { evictFromServerRooms } from "../lib/roomAccess.ts";
@@ -999,7 +999,8 @@ export const getUserConversations = async (c: Context) => {
 
     // Round trip 2: participants, each conversation's latest visible message,
     // and every unread count — all computable from round trip 1's results.
-    const [participantDocs, lastMsgDocs, unreadRows] = await Promise.all([
+    const [receipts, participantDocs, lastMsgDocs, unreadRows] = await Promise.all([
+      peerReceipts(visibleConversations, id.toString()),
       participantIds.length
         ? User.find({ _id: { $in: participantIds } }).select(
             "name profilePic settings.privacy.profileVisibility"
@@ -1110,6 +1111,8 @@ export const getUserConversations = async (c: Context) => {
         _id: conv._id,
         participants: redactedParticipants,
         lastMessage,
+        lastDeliveredAt: receipts.get(String(conv._id))?.lastDeliveredAt ?? null,
+        lastSeenAt: receipts.get(String(conv._id))?.lastReadAt ?? null,
         unreadCount: unreadByConv.get(conv._id.toString()) ?? 0,
         // "Mark as unread" from the list (doesn't change unreadCount or the
         // other person's read ticks).

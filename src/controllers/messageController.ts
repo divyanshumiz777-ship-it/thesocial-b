@@ -83,6 +83,24 @@ export const searchMessages = async (c: Context) => {
   }
 };
 
+export async function channelMentionRecipients(mentions: unknown[], serverId: string) {
+  const ids = [...new Set(mentions.flatMap(id =>
+    typeof id === "string" && mongoose.Types.ObjectId.isValid(id) ? [id.toLowerCase()] : []
+  ))];
+  if (!ids.length) return [];
+
+  const recipients = await User.find(
+    { _id: { $in: ids } },
+    "settings.notifications.level settings.mutedServers"
+  ).lean();
+  return recipients.flatMap(({ _id, settings }) => {
+    const level = settings?.notifications?.level || "all";
+    if (level !== "all" && level !== "mentions") return [];
+    if (settings?.mutedServers?.some(id => String(id) === serverId)) return [];
+    return [String(_id)];
+  });
+}
+
 export const createMessage = async (c: Context) => {
   try {
     const io: Server = c.get("io");
@@ -375,17 +393,7 @@ export const createMessage = async (c: Context) => {
       messageId: newMessage._id.toString(),
     }, io);
 
-    // Fire-and-forget, and fanned out rather than looped sequentially — the
-    // sender's 201 must not wait on anyone else's notification row. This
-    // previously ran, inline and awaited, one `User.findById` PLUS one
-    // `createNotification` (itself ~3 sequential DB round trips: block-check,
-    // Notification.create, populated findById) per mentioned user, in series —
-    // so an @everyone-style message with several mentions blocked its own
-    // sender for the sum of all of them. Same treatment the sibling DM path
-    // (dmController.ts's createDm) already gives its `dm_message` notification.
-    // createNotification swallows its own errors and resolves to null, and the
-    // wrapper try/catch covers the Channel.findById above it, so this can
-    // never surface as an unhandled rejection.
+    // Keep preference reads and notification writes off the send path.
     if (mentions.length > 0) {
       void (async () => {
         try {
@@ -394,21 +402,9 @@ export const createMessage = async (c: Context) => {
             (populatedMessage as any)?.sender?.name || "Someone";
           const snippet = String(content || "").slice(0, 140);
 
+          const recipients = await channelMentionRecipients(mentions, String(serverId));
           await Promise.all(
-            (mentions as string[]).map(async (recipientId) => {
-              if (!mongoose.Types.ObjectId.isValid(recipientId)) return;
-              const recipient =
-                await User.findById(recipientId).select("settings");
-              const level =
-                (recipient as any)?.settings?.notifications?.level || "all";
-              const mutedServers: string[] = (
-                (recipient as any)?.settings?.mutedServers || []
-              ).map(String);
-
-              const allowByLevel = level === "all" || level === "mentions";
-              const muted = mutedServers.includes(String(serverId));
-              if (!allowByLevel || muted) return;
-
+            recipients.map(async (recipientId) => {
               const actionUrl = `${
                 getPublicWebUrl()
               }/community/${serverId}/${channelId}?messageId=${String(
@@ -434,8 +430,8 @@ export const createMessage = async (c: Context) => {
               }
             })
           );
-        } catch (e) {
-          console.error("Failed to create mention notifications:", e);
+        } catch {
+          console.error("Failed to create mention notifications");
         }
       })();
     }

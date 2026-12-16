@@ -18,7 +18,7 @@ vi.mock("../src/lib/roomAccess.ts", () => ({ canReadChannel }));
 
 import Message from "../src/models/Message.ts";
 import User from "../src/models/User.ts";
-import { deleteMessage, getMessagesByChannelId } from "../src/controllers/messageController.ts";
+import { channelMentionRecipients, deleteMessage, getMessagesByChannelId } from "../src/controllers/messageController.ts";
 
 const SENDER_ID = "507f1f77bcf86cd799439001";
 const OTHER_USER_ID = "507f1f77bcf86cd799439099";
@@ -214,4 +214,25 @@ describe("getMessagesByChannelId (channel messages)", () => {
       expect.objectContaining({ channel: CHANNEL_ID, deletedFor: { $ne: SENDER_ID } }),
     );
   });
+});
+
+it("batches channel mentions and skips muted, disabled and missing users", async () => {
+  (User.find as any).mockReturnValue({ lean: async () => [
+    { _id: SENDER_ID, settings: { mutedServers: ["server"] } },
+    { _id: OTHER_USER_ID, settings: { notifications: { level: "none" } } },
+    { _id: MESSAGE_ID, settings: { notifications: { level: "mentions" } } },
+    { _id: CHANNEL_ID },
+  ] });
+  const ids = [SENDER_ID, OTHER_USER_ID, MESSAGE_ID, CHANNEL_ID, "a".repeat(24)];
+  expect(await channelMentionRecipients([...ids, MESSAGE_ID.toUpperCase(), "bad"], "server"))
+    .toEqual([MESSAGE_ID, CHANNEL_ID]);
+  expect(User.find).toHaveBeenCalledTimes(1);
+  expect(User.find).toHaveBeenCalledWith({ _id: { $in: ids } },
+    "settings.notifications.level settings.mutedServers");
+  expect(User.findById).not.toHaveBeenCalled();
+});
+
+it("skips the query for invalid mentions", async () => {
+  expect(await channelMentionRecipients([null, "bad"], "server")).toEqual([]);
+  expect(User.find).not.toHaveBeenCalled();
 });

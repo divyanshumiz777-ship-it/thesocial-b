@@ -126,6 +126,9 @@ export const createNotification = async (data: {
   }
 };
 
+// Historical recaps have no chat destination. Keep them out of both the list and badges.
+const inboxFilter = (recipient: string) => ({ recipient, type: { $ne: "voice_session_summary" } });
+
 export const getNotifications = async (
   c: Context<{ Variables: { user: UserPayload; io?: Server } }>
 ) => {
@@ -135,7 +138,7 @@ export const getNotifications = async (
   const unreadOnly = c.req.query("unreadOnly") === "true";
 
   try {
-    const query: any = { recipient: user.id };
+    const query: any = inboxFilter(user.id);
     if (unreadOnly) {
       query.read = false;
     }
@@ -150,7 +153,7 @@ export const getNotifications = async (
         .limit(limit)
         .lean(),
       Notification.countDocuments(query),
-      Notification.countDocuments({ recipient: user.id, read: false }),
+      Notification.countDocuments({ ...inboxFilter(user.id), read: false }),
     ]);
 
     return c.json(
@@ -178,7 +181,7 @@ export const getUnreadCount = async (
 
   try {
     const unreadCount = await Notification.countDocuments({
-      recipient: user.id,
+      ...inboxFilter(user.id),
       read: false,
     });
 

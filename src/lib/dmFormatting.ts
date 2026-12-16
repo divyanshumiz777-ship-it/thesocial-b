@@ -1,3 +1,4 @@
+import type { Types } from "mongoose";
 import Message from "../models/Message.ts";
 import ConversationReadStatus from "../models/ConversationReadStatus.ts";
 
@@ -108,4 +109,22 @@ export async function formatSingleConversationForUser(
     updatedAt: conv.updatedAt,
     lastActivityAt: lastMessage?.createdAt ?? conv.updatedAt,
   };
+}
+
+/** Match exact peer/conversation pairs using the read-status compound index. */
+export async function peerReceipts(
+  conversations: { _id: Types.ObjectId; participants: Types.ObjectId[] }[],
+  viewer: string,
+) {
+  const pairs = conversations.flatMap(({ _id, participants }) => {
+    if (participants.length !== 2 || !participants.some(p => String(p) === viewer)) return [];
+    const user = participants.find(p => String(p) !== viewer);
+    return user ? [{ conversation: _id, user }] : [];
+  });
+  // Avoid hydrating missing lastReadAt with the schema's Date.now default.
+  const rows = pairs.length
+    ? await ConversationReadStatus.find({ $or: pairs })
+        .select("conversation lastReadAt lastDeliveredAt").lean()
+    : [];
+  return new Map(rows.map(row => [String(row.conversation), row] as const));
 }

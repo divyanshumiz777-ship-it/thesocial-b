@@ -28,6 +28,8 @@ export const NOTHING_READ = new Date(0);
 
 async function hasLiveSocket(io: Server, userId: string): Promise<boolean> {
   try {
+    // A local member proves presence. A local miss still needs the Redis adapter.
+    if (io.sockets?.adapter?.rooms?.get(userId)?.size) return true;
     // Cluster-wide (Redis adapter): the personal room every socket joins.
     return (await io.in(userId).fetchSockets()).length > 0;
   } catch {

@@ -15,6 +15,7 @@ import {
 import { formatSingleConversationForUser } from "../lib/dmFormatting.ts";
 import { isMemberDmBlocked } from "../lib/serverPrivacy.ts";
 import { deferFailure } from "../lib/deferFailure.ts";
+import { canQuote } from "../lib/replyScope.ts";
 import { isAcceptableClientAttachment } from "../lib/cloudinary.ts";
 import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
 import { isValidChatTheme } from "../constants/chatThemes.ts";
@@ -122,24 +123,22 @@ export const createDm = async (c: Context) => {
         replyToId = null;
       }
     }
-    // Those two are deferred (see lib/deferFailure.ts): the old code only
-    // read them after the insert, so a failure of either must not pre-empt
-    // the checks or the idempotent-retry 200 — it surfaces where they're
-    // used, after the insert, as the old post-insert populate's did.
-    const [sender, receiver, dmBlocked, existingConversation, readSenderProfile, readReplyTo] =
+    // Start public display reads now, but let the guarded write overlap them.
+    // deferFailure keeps early denials and retries independent of these reads.
+    const profile = deferFailure(User.findById(senderId).select("name profilePic about"));
+    const quote = deferFailure(
+      replyToId
+        ? Message.findById(replyToId)
+            .populate({ path: "sender", select: "name profilePic" })
+        : Promise.resolve(undefined)
+    );
+
+    const [sender, receiver, dmBlocked, existingConversation] =
       await Promise.all([
         User.findById(senderId),
         User.findById(receiverId),
         isMemberDmBlocked(senderId, receiverId),
         Conversation.findOne({ participants: { $all: participants } }),
-        deferFailure(User.findById(senderId).select("name profilePic about")),
-        deferFailure(
-          replyToId
-            ? Message.findById(replyToId)
-                .populate({ path: "sender", select: "name profilePic" })
-                
-            : Promise.resolve(undefined)
-        ),
       ]);
     if (!sender) {
       return c.json({ error: "Sender not found" }, 404);
@@ -250,6 +249,10 @@ export const createDm = async (c: Context) => {
       }
     }
 
+    const readReplyTo = await quote;
+    if (replyTo && (!replyToId || !canQuote(readReplyTo(), "conversationId", conversation._id, String(senderId)))) {
+      return c.json({ error: "Reply unavailable" }, 400);
+    }
     let newMessage;
     try {
       newMessage = await Message.create({
@@ -258,7 +261,7 @@ export const createDm = async (c: Context) => {
         conversationId: conversation._id,
         attachments: attachmentsV2.map((a) => a.url as string),
         attachmentsV2,
-        replyTo: replyTo || undefined,
+        replyTo: replyToId ?? undefined,
         ...(clientMessageId ? { clientMessageId } : {}),
       });
     } catch (err) {
@@ -304,6 +307,7 @@ export const createDm = async (c: Context) => {
     // marks the path populated, so this serializes exactly as the old
     // findById + populate did — including null for a replied-to message
     // that no longer exists.
+    const readSenderProfile = await profile;
     newMessage.set("sender", readSenderProfile());
     const replyToDoc = readReplyTo();
     if (replyToDoc !== undefined) newMessage.set("replyTo", replyToDoc);

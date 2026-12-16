@@ -193,8 +193,8 @@ export async function revealCrushEvent(
         notifyInBackground(io, {
           recipient: userId,
           type: "crush_matched",
-          title: "New Crush Match",
-          message: "Open Crush Match to view your mutual match.",
+          title: "TheSocial",
+          message: "You have a new notification.",
           actionUrl: "/crush",
         } as Parameters<typeof notifyInBackground>[1]);
       }

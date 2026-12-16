@@ -68,15 +68,18 @@ export async function enqueue(redis: Redis, entry: WaitingEntry, includeGeneral:
   await tx.exec();
 }
 
-/** Join the general queue (the 10 s fallback) if still waiting. */
-export async function addToGeneral(redis: Redis, userId: string, mode: OpenMode): Promise<boolean> {
-  if (!(await redis.exists(openKeys.waiting(userId)))) return false;
-  await redis.multi().lrem(openKeys.queue(mode, ANY_TAG), 0, userId).rpush(openKeys.queue(mode, ANY_TAG), userId).exec();
-  return true;
-}
-
-export async function refreshWaiting(redis: Redis, userId: string): Promise<boolean> {
-  return (await redis.expire(openKeys.waiting(userId), WAITING_TTL_S)) === 1;
+/** Renew only our own search. Retry general fallback on the next tick if Redis fails. */
+export async function refreshWaiting(redis: Redis, entry: WaitingEntry, addGeneral: boolean): Promise<boolean> {
+  const result = await redis.eval(`
+    if redis.call('HGET', KEYS[1], 'socketId') ~= ARGV[1] then return 0 end
+    if ARGV[4] == '1' then
+      redis.call('LREM', KEYS[2], 0, ARGV[2])
+      redis.call('RPUSH', KEYS[2], ARGV[2])
+    end
+    return redis.call('EXPIRE', KEYS[1], ARGV[3])
+  `, 2, openKeys.waiting(entry.userId), openKeys.queue(entry.mode, ANY_TAG),
+    entry.socketId, entry.userId, WAITING_TTL_S, addGeneral ? "1" : "0");
+  return result === 1;
 }
 
 export async function dequeue(redis: Redis, userId: string, mode: OpenMode, tags: string[], socketId = ""): Promise<void> {
@@ -114,6 +117,7 @@ export interface FindPartnerOptions {
   /** May these two be paired? (not blocked, not recently paired, ...) */
   compatible: (me: WaitingEntry, otherId: string) => Promise<boolean>;
   scanLimit?: number;
+  offsets?: Map<string, number>;
 }
 
 /**
@@ -131,13 +135,18 @@ export async function findAndClaimPartner(
   const limit = opts.scanLimit ?? 50;
   const tried = new Set<string>([me.userId]);
   for (const q of queues) {
-    const ids = await redis.lrange(q, 0, limit - 1);
+    // Advance each queue independently so an incompatible prefix cannot starve later users.
+    const start = opts.offsets?.get(q) ?? 0;
+    const ids = await redis.lrange(q, start, start + limit - 1);
+    opts.offsets?.set(q, ids.length === limit ? start + limit : 0);
     for (const otherId of ids) {
       if (tried.has(otherId)) continue;
       tried.add(otherId);
       const other = await getWaiting(redis, otherId);
       if (!other) {
-        await redis.lrem(q, 0, otherId); // stale entry
+        await redis.eval(`
+          if redis.call('EXISTS', KEYS[1]) == 0 then redis.call('LREM', KEYS[2], 0, ARGV[1]) end
+        `, 2, openKeys.waiting(otherId), q, otherId);
         continue;
       }
       if (other.mode !== me.mode) continue;
@@ -145,7 +154,7 @@ export async function findAndClaimPartner(
       const pair = await claimPair(redis, me.userId, otherId, me.socketId, other.socketId);
       if (pair) {
         // Best-effort queue cleanup; stale ids are skipped anyway.
-        await Promise.all([
+        await Promise.allSettled([
           dequeue(redis, me.userId, me.mode, me.tags, me.socketId),
           dequeue(redis, otherId, other.mode, other.tags, other.socketId),
         ]);

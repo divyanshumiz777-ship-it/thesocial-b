@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { registerVoiceHandlers } from "./lib/voiceHandlers.ts";
 import SupportTicket from "./models/SupportTicket.ts";
 import UserReport from "./models/UserReport.ts";
 import { deliverPendingOnConnect } from "./lib/dmDelivery.ts";
@@ -23,10 +24,6 @@ import VoiceSessionTranscript from "./models/VoiceSessionTranscript.ts";
 import Channel from "./models/Channel.ts";
 import DiscordServer from "./models/DiscordServer.ts";
 import ServerMember from "./models/ServerMember.ts";
-import {
-  createNotification,
-  sendNotificationViaSocket,
-} from "./controllers/notificationController.ts";
 import {
   forwardSummarizeVoiceSession,
   forwardTranscribeAudio,
@@ -360,7 +357,7 @@ async function startServer() {
           void (async () => {
             // Cluster-wide: the reconnect may have landed on another instance.
             if ((await userIdsInRoom(io, channelId)).has(userId)) return;
-            io.to(channelId).emit("webrtc:user-left", { userId });
+            io.to(channelId).emit("webrtc:user-left", { channelId, userId });
             await endVoiceSessionIfEmpty(channelId);
           })().catch((err) => console.error("voice leave grace error:", err));
         }, VOICE_LEAVE_GRACE_MS),
@@ -394,9 +391,9 @@ async function startServer() {
         // the two must not silently take that immunity away by letting a
         // ServerMember error fail the whole lookup and deny the owner too.
         const channel = await Channel.findById(channelId)
-          .select("server transcriptionEnabled")
+          .select("server type transcriptionEnabled")
           .lean();
-        if (!channel) return denied;
+        if (!channel || (channel.type !== "Voice" && channel.type !== "Video")) return denied;
         const [server, isMember] = await Promise.all([
           DiscordServer.findById(channel.server).select("owner").lean(),
           // A ban keeps the ServerMember row (banned.isBanned) — a plain
@@ -587,28 +584,6 @@ async function startServer() {
           sessionId,
           summaryPreview: result.summary.slice(0, 140),
         });
-
-        const recipientIds = session.participants.map((p) => p.toString());
-        await Promise.all(
-          recipientIds.map(async (recipientId) => {
-            const notification = await createNotification({
-              recipient: recipientId,
-              type: "voice_session_summary",
-              title: `Voice session summary ready — #${channel.name}`,
-              message: result.summary.slice(0, 140),
-              metadata: {
-                serverId: server._id.toString(),
-                serverName: server.name,
-                channelId: channel._id.toString(),
-                channelName: channel.name,
-                sessionId,
-              },
-            });
-            if (notification) {
-              sendNotificationViaSocket(io, recipientId, notification);
-            }
-          }),
-        );
       } catch (err) {
         console.error("summarizeVoiceSession error:", err);
         try {
@@ -845,14 +820,15 @@ async function startServer() {
 
       // Send current online snapshot to the newly connected client
       try {
+        const onlineUserIds: string[] = [];
+        const statuses: Record<string, PresenceStatus> = Object.create(null);
+        onlineUsers.forEach(({ status }, uid) => {
+          onlineUserIds.push(uid);
+          statuses[uid] = status;
+        });
         socket.emit("presence:snapshot", {
-          onlineUserIds: Array.from(onlineUsers.keys()),
-          statuses: Object.fromEntries(
-            Array.from(onlineUsers.entries()).map(([uid, entry]) => [
-              uid,
-              entry.status,
-            ]),
-          ),
+          onlineUserIds,
+          statuses,
           ts: Date.now(),
         });
       } catch {
@@ -1159,75 +1135,24 @@ async function startServer() {
 
       // ── WebRTC signalling ───────────────────────────────────────────────────
 
-      socket.on(
-        "webrtc:join",
-        // `userId` is deliberately NOT read from the client payload here —
-        // every other handler in this file uses connectedUserId (the
-        // JWT-verified identity from the handshake); trusting a
-        // client-supplied userId would let a modified client impersonate
-        // anyone in session participant tracking, notifications, and the
-        // RAG-indexed transcript's speaker attribution.
-        //
-        // `resume` is set by a client re-sending this after its socket
-        // reconnected mid-call (see useWebRTC's reconnect handling). It is
-        // relayed so peers whose connection to this user is still healthy
-        // keep it instead of rebuilding it from scratch.
-        async ({ channelId, resume }: { channelId: string; resume?: boolean }) => {
-          try {
-            const { allowed, transcriptionEnabled } = await canJoinVoiceChannel(
-              channelId,
-              connectedUserId,
-            );
-            if (!allowed) {
-              socket.emit("webrtc:join-denied", { channelId });
-              return;
-            }
-            socket.join(channelId);
-            joinedRooms.add(channelId);
-            voiceRooms.add(channelId);
-            cancelVoiceLeave(connectedUserId, channelId);
-            io.to(channelId).emit("webrtc:user-joined", {
-              userId: connectedUserId,
-              resume: !!resume,
-            });
-            const sessionId = await startOrJoinVoiceSession(channelId, connectedUserId);
-            // Told only to the joining socket (not broadcast) — this is how
-            // a client learns which session its own captions belong to,
-            // whether it just started the session or joined an existing one.
-            if (sessionId) {
-              socket.emit("voice:session-active", { channelId, sessionId });
-            }
-            // Fire-and-forget: absorb a Render free-tier cold start on the
-            // chat-service NOW, in the background, while the user still has
-            // to click through the consent banner before any real audio
-            // chunk is sent — see warmChatService's own comment for why this
-            // is what actually fixes "captions keep failing" in production
-            // (forwardTranscribeAudio's per-chunk budget is deliberately too
-            // tight to survive a cold start on its own).
-            if (transcriptionEnabled && isChatServiceEnabled()) {
-              void warmChatService();
-            }
-          } catch {
-            /* non-fatal */
-          }
+      registerVoiceHandlers(socket, connectedUserId, joinedRooms, voiceRooms, {
+        canJoin: canJoinVoiceChannel,
+        joined(channelId, resume) {
+          cancelVoiceLeave(connectedUserId, channelId);
+          io.to(channelId).emit("webrtc:user-joined", { channelId, userId: connectedUserId, resume });
         },
-      );
-
-      socket.on(
-        "webrtc:leave",
-        async ({ channelId }: { channelId: string }) => {
-          try {
-            socket.leave(channelId);
-            joinedRooms.delete(channelId);
-            voiceRooms.delete(channelId);
-            cancelVoiceLeave(connectedUserId, channelId);
-            io.to(channelId).emit("webrtc:user-left", { userId: connectedUserId });
-            await endVoiceSessionIfEmpty(channelId);
-          } catch {
-            /* non-fatal */
-          }
+        start: startOrJoinVoiceSession,
+        warm() {
+          if (isChatServiceEnabled()) void warmChatService();
         },
-      );
+        async left(channelId) {
+          cancelVoiceLeave(connectedUserId, channelId);
+          if ((await userIdsInRoom(io, channelId)).has(connectedUserId)) return;
+          io.to(channelId).emit("webrtc:user-left", { channelId, userId: connectedUserId });
+          await endVoiceSessionIfEmpty(channelId);
+        },
+        endIfEmpty: endVoiceSessionIfEmpty,
+      });
 
       // Pure SDP/ICE relay — but each still needs two checks the previous
       // version skipped: (1) the sender must actually be a member of the
@@ -1333,7 +1258,7 @@ async function startServer() {
             .lean();
           if (!session || session.status !== "active") return;
           const channelId = session.channel.toString();
-          if (!voiceRooms.has(channelId)) return;
+          if (!voiceRooms.has(channelId) || !socket.rooms.has(channelId)) return;
           voiceSessionChannels.set(sessionId, channelId);
           if (!voiceConsent.has(sessionId)) voiceConsent.set(sessionId, new Set());
           voiceConsent.get(sessionId)!.add(connectedUserId);
@@ -1357,7 +1282,7 @@ async function startServer() {
         !!channelId &&
         !!voiceConsent.get(sessionId)?.has(connectedUserId) &&
         voiceSessionChannels.get(sessionId) === channelId &&
-        voiceRooms.has(channelId);
+        voiceRooms.has(channelId) && socket.rooms.has(channelId);
 
       socket.on(
         "voice:caption",

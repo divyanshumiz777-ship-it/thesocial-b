@@ -320,6 +320,52 @@ describe("open chat sessions", () => {
     expect(a.received(E.OPEN_FRIENDED)).toHaveLength(1);
   });
 
+  live("resume keeps queue position, restores lost waits and replays a missed match only to its owner", async () => {
+    const a = await makeClient(), b = await makeClient();
+    const resume = () => a.socket.fire(E.OPEN_JOIN, { mode: "text", tags: [tags[0]], resume: true });
+    await a.join();
+    expect(await resume()).toEqual({ ok: true });
+    expect(a.received(E.OPEN_WAITING)).toHaveLength(1);
+    await redis.del(openKeys.waiting(a.userId));
+    expect(await resume()).toEqual({ ok: true });
+    expect(a.received(E.OPEN_WAITING)).toHaveLength(2);
+    await b.join();
+    const original = a.received(E.OPEN_MATCHED)[0];
+    expect(original).toBeDefined();
+    expect(await resume()).toEqual({ ok: true });
+    expect(a.received(E.OPEN_MATCHED)).toEqual([original, original]);
+    expect(b.received(E.OPEN_MATCHED)).toHaveLength(1);
+    expect(await redis.get(openKeys.sessionCount(a.userId))).toBe("1");
+    const other = new FakeSocket("other-device");
+    registerOpenChatHandlers(fakeIo as any, other as any, a.userId);
+    expect((await other.fire(E.OPEN_JOIN, { mode: "text", resume: true })).code).toBe("MOVED");
+    expect(await redis.get(openKeys.userSession(a.userId))).toBe(original.payload.sessionId);
+  });
+
+  live("a leave during async join guards cannot resurrect the search", async () => {
+    const a = await makeClient();
+    const pending = a.join();
+    await a.socket.fire(E.OPEN_LEAVE, {});
+    await pending;
+    expect(await redis.exists(openKeys.waiting(a.userId))).toBe(0);
+    expect(a.received(E.OPEN_WAITING)).toHaveLength(0);
+  });
+
+  live("closing an older pairing preserves a newer partner session", async () => {
+    const { a, b, sessionId } = await matchedPair();
+    const key = openKeys.userSession(a.userId);
+    await redis.set(key, "new-session", "EX", 60);
+    try {
+      await b.socket.fire(E.OPEN_LEAVE, {});
+      expect(await redis.get(key)).toBe("new-session");
+      expect(await redis.exists(openKeys.userSession(b.userId))).toBe(0);
+      expect(await redis.exists(openKeys.session(sessionId))).toBe(0);
+    } finally {
+      // The synthetic newer session has no socket to run its own disconnect.
+      await redis.del(key);
+    }
+  });
+
   live("Next ends the session for the partner and requeues the user", async () => {
     const { a, b, sessionId } = await matchedPair();
     expect(await b.socket.fire(E.OPEN_NEXT, { sessionId })).toEqual({ ok: true });

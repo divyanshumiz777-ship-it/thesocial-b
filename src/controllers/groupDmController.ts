@@ -18,6 +18,7 @@ import { forwardDeleteContent, isChatServiceEnabled } from "../lib/chatServiceCl
 import { createNotification, sendNotificationViaSocket } from "./notificationController.ts";
 import { getActiveGroupCall } from "../lib/groupCallService.ts";
 import { deferFailure } from "../lib/deferFailure.ts";
+import { canQuote } from "../lib/replyScope.ts";
 import { evictFromGroupRoom } from "../lib/roomAccess.ts";
 import { isSessionAccountActive } from "../lib/accountStatus.ts";
 
@@ -1107,17 +1108,17 @@ export const sendMessage = async (c: Context) => {
         ? new mongoose.Types.ObjectId(replyTo)
         : null;
 
-    // Every read the send needs is independent of the others — the
-    // membership read, the idempotency pre-check, and the two docs the new
-    // message gets populated with (the sender is the requester; the
-    // replied-to message's id is known up front) — so they're issued together
-    // instead of as a serial chain around the insert. The gates below still
-    // run in their original order. The other three are deferred (see
-    // lib/deferFailure.ts) — each surfaces its result, or its failure, only
-    // where the old code ran it: the pre-check after the membership/disabled
-    // gates (clientMessageId is raw client input, so its cast can fail), the
-    // populate docs after the save.
-    const [group, readExisting, readSender, readReplyTo] = await Promise.all([
+    // Start public display reads now, but let the guarded write overlap them.
+    // deferFailure keeps early denials and retries independent of these reads.
+    const profile = deferFailure(User.findById(userId).select("name profilePic"));
+    const quote = deferFailure(
+      replyToId
+        ? Message.findById(replyToId)
+            .populate("sender", "name profilePic")
+        : Promise.resolve(undefined)
+    );
+
+    const [group, readExisting] = await Promise.all([
       Group.findById(groupId),
       // A client retrying a send whose OWN response it never received (a
       // client-side timeout/abort on a request that had actually already
@@ -1127,14 +1128,6 @@ export const sendMessage = async (c: Context) => {
         clientMessageId
           ? findByClientMessageId(groupId, userId, clientMessageId)
           : Promise.resolve(null)
-      ),
-      deferFailure(User.findById(userId).select("name profilePic")),
-      deferFailure(
-        replyToId
-          ? Message.findById(replyToId)
-              .populate("sender", "name profilePic")
-              
-          : Promise.resolve(undefined)
       ),
     ]);
     if (!group) return c.json({ error: "Group not found" }, 404);
@@ -1153,6 +1146,10 @@ export const sendMessage = async (c: Context) => {
     const existing = readExisting();
     if (existing) return c.json({ success: true, message: existing.toObject() }, 200);
 
+    const readReplyTo = await quote;
+    if (replyTo && (!replyToId || !canQuote(readReplyTo(), "groupId", groupId, String(userId)))) {
+      return c.json({ error: "Reply unavailable" }, 400);
+    }
     let message;
     try {
       message = new Message({
@@ -1194,6 +1191,7 @@ export const sendMessage = async (c: Context) => {
     // Assigning a document of the ref'd model marks the path populated, so
     // toObject() yields exactly what that populate did — including null for
     // a sender or replied-to message that no longer exists.
+    const readSender = await profile;
     message.set("sender", readSender());
     if (replyToId) message.set("replyTo", readReplyTo());
 

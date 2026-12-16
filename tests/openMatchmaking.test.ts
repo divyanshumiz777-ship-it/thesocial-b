@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import Redis from "ioredis";
 import { randomUUID } from "node:crypto";
-import { claimPair, dequeue, enqueue, findAndClaimPartner, getWaiting, type WaitingEntry } from "../src/lib/openChat/matchmaking.ts";
+import { refreshWaiting, claimPair, dequeue, enqueue, findAndClaimPartner, getWaiting, type WaitingEntry } from "../src/lib/openChat/matchmaking.ts";
 import { ANY_TAG, openKeys } from "../src/lib/openChat/openKeys.ts";
 
 // Runs against the LOCAL Redis (127.0.0.1:6379) with unique per-run tags
@@ -57,9 +57,24 @@ describe("open chat matchmaking (local Redis)", () => {
     await enqueue(redis, { ...entry(a), socketId: "phone" }, false);
     await enqueue(redis, entry(b), false);
     expect(await findAndClaimPartner(redis, entry(a), false, always)).toBeNull();
+    expect(await refreshWaiting(redis, entry(a), true)).toBe(false);
+    expect(await redis.lrange(openKeys.queue("text", ANY_TAG), 0, -1)).not.toContain(a);
     await dequeue(redis, a, "text", [tag], entry(a).socketId);
     expect((await getWaiting(redis, a))?.socketId).toBe("phone");
     expect(await findAndClaimPartner(redis, entry(b), false, always)).not.toBeNull();
+  });
+
+  it("advances past an incompatible prefix on retry", async ctx => {
+    if (!available) ctx.skip();
+    const blocked = entry(uid()), partner = entry(uid()), me = entry(uid());
+    for (const e of [blocked, partner, me]) await enqueue(redis, e, false);
+    const options = {
+      scanLimit: 1, offsets: new Map<string, number>(),
+      compatible: async (_: WaitingEntry, id: string) => id !== blocked.userId,
+    };
+    expect(await findAndClaimPartner(redis, me, false, options)).toBeNull();
+    expect((await findAndClaimPartner(redis, me, false, options))?.[1]).toEqual(partner);
+    await dequeue(redis, blocked.userId, "text", [tag]);
   });
 
   it("pairs two users waiting on the same tag and removes both from waiting", async (ctx) => {
