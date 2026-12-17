@@ -60,6 +60,36 @@ it("excludes historical voice recaps from the inbox and both unread counts", asy
   ]);
 });
 
+it("uses one full count for both unread-only totals, independent of page size", async () => {
+  const query = {
+    populate: vi.fn().mockReturnThis(), sort: vi.fn().mockReturnThis(),
+    skip: vi.fn().mockReturnThis(), limit: vi.fn().mockReturnThis(), lean: async () => [],
+  };
+  vi.mocked(Notification.find).mockReturnValue(query as any);
+  vi.mocked(Notification.countDocuments).mockResolvedValueOnce(23);
+  const ctx = {
+    get: () => ({ id: RECIPIENT }),
+    req: { query: (key: string) => key === "unreadOnly" ? "true" : undefined },
+    json: vi.fn(),
+  };
+  await getNotifications(ctx as any);
+  const filter = { recipient: RECIPIENT, read: false, type: { $ne: "voice_session_summary" } };
+  expect(Notification.find).toHaveBeenCalledWith(filter);
+  expect(vi.mocked(Notification.countDocuments).mock.calls).toEqual([[filter]]);
+  expect(ctx.json.mock.calls[0][0].pagination).toMatchObject({
+    totalNotifications: 23, unreadCount: 23, totalPages: 2,
+  });
+});
+
+it("declares an index covering the unread badge filter", async () => {
+  const { default: model } = await vi.importActual<typeof import("../src/models/Notification.ts")>(
+    "../src/models/Notification.ts"
+  );
+  expect(model.schema.indexes().map(([keys]) => keys)).toContainEqual({
+    recipient: 1, read: 1, type: 1,
+  });
+});
+
 describe("createNotification", () => {
   it.each(["dm_message", "group_message"])("keeps %s sender and preview inside the app", async type => {
     mockUsers({ [SENDER]: { _id: SENDER, name: "Ada" }, [RECIPIENT]: { _id: RECIPIENT } });

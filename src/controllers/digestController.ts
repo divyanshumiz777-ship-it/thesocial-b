@@ -2,10 +2,9 @@ import { Context } from "hono";
 import User from "../models/User.ts";
 import DiscordServer from "../models/DiscordServer.ts";
 import Conversation from "../models/Conversation.ts";
-import Group from "../models/Group.ts";
 import Message from "../models/Message.ts";
-import { Reel } from "../models/Reel.ts";
-import Follow from "../models/Follow.ts";
+import ChannelReadStatus from "../models/ChannelReadStatus.ts";
+import ConversationReadStatus from "../models/ConversationReadStatus.ts";
 import { forwardCatchMeUpDigest, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
 
 const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -18,30 +17,37 @@ const MIN_AWAY_MS = 2 * 60 * 60 * 1000; // 2 hours
 // since a flaky connection can cause many short disconnects in a row.
 const REPROMPT_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
+async function readMarkers(user: string, since: Date) {
+  const filter = { user, lastReadAt: { $gt: since } };
+  const [channels, conversations] = await Promise.all([
+    ChannelReadStatus.find(filter).select("channel lastReadAt").lean(),
+    ConversationReadStatus.find(filter).select("conversation lastReadAt").lean(),
+  ]);
+  return [
+    ...channels.map(r => ({ channel: r.channel, createdAt: { $lte: r.lastReadAt } })),
+    ...conversations.map(r => ({ conversationId: r.conversation, createdAt: { $lte: r.lastReadAt } })),
+  ];
+}
+
 async function hasNewContentSince(userId: string, since: Date): Promise<boolean> {
-  const [serverIds, convoIds, groupIds, followedCreatorIds] = await Promise.all([
+  const [servers, conversations, markers] = await Promise.all([
     DiscordServer.find({ "members.user": userId }).distinct("_id"),
-    Conversation.find({ participants: userId }).distinct("_id"),
-    Group.find({ participants: userId }).distinct("_id"),
-    Follow.find({ follower: userId, status: "accepted" }).distinct("followee"),
+    Conversation.find({ participants: userId, deletedFor: { $ne: userId }, hiddenFor: { $ne: userId } }).distinct("_id"),
+    readMarkers(userId, since),
   ]);
-
-  const [hasChannelMsg, hasDmMsg, hasGroupMsg, hasReel] = await Promise.all([
-    serverIds.length
-      ? Message.exists({ server: { $in: serverIds }, channel: { $exists: true }, createdAt: { $gt: since } })
-      : Promise.resolve(false),
-    convoIds.length
-      ? Message.exists({ conversationId: { $in: convoIds }, createdAt: { $gt: since } })
-      : Promise.resolve(false),
-    groupIds.length
-      ? Message.exists({ groupId: { $in: groupIds }, createdAt: { $gt: since } })
-      : Promise.resolve(false),
-    followedCreatorIds.length
-      ? Reel.exists({ creator_id: { $in: followedCreatorIds }, isDeleted: false, createdAt: { $gt: since } })
-      : Promise.resolve(false),
-  ]);
-
-  return Boolean(hasChannelMsg || hasDmMsg || hasGroupMsg || hasReel);
+  if (!servers.length && !conversations.length) return false;
+  return Boolean(await Message.exists({
+    $or: [
+      { server: { $in: servers }, channel: { $ne: null } },
+      { conversationId: { $in: conversations } },
+    ],
+    createdAt: { $gt: since },
+    sender: { $ne: userId },
+    deletedFor: { $ne: userId },
+    deletedForEveryone: { $ne: true },
+    "readBy.user": { $ne: userId },
+    ...(markers.length ? { $nor: markers } : {}),
+  }));
 }
 
 // GET /api/v1/digest/catch-me-up/eligibility — cheap peek: should a proactive
@@ -51,6 +57,7 @@ async function hasNewContentSince(userId: string, since: Date): Promise<boolean>
 // being new content since their last-seen digest window.
 export const getCatchMeUpEligibility = async (c: Context) => {
   try {
+    c.header("Cache-Control", "private, no-store");
     const me = c.get("user");
     const userDoc = await User.findById(me.id).select("lastDisconnectedAt catchMeUpSeenAt createdAt");
     if (!userDoc) return c.json({ error: "User not found" }, 404);
@@ -79,21 +86,21 @@ export const getCatchMeUpEligibility = async (c: Context) => {
     }
 
     return c.json({ eligible: true, since: since.toISOString(), awayMs });
-  } catch (error) {
-    console.error("Error checking catch-me-up eligibility:", error);
+  } catch {
+    console.error("Error checking catch-me-up eligibility");
     return c.json({ error: "Internal server error" }, 500);
   }
 };
 
 // GET /api/v1/digest/catch-me-up — "while you were away" across every
-// server the caller belongs to, plus DMs/group DMs/reels from followed
-// creators. Uses a dedicated watermark (User.catchMeUpSeenAt), not
+// server the caller belongs to, plus DMs. Uses a dedicated watermark (User.catchMeUpSeenAt), not
 // User.lastSeen — see the model's own comment on why lastSeen can't serve
 // double duty here. A pure read: does NOT advance the watermark itself
 // (see ackCatchMeUpDigest below) — a GET that mutates state made "peek
 // without consuming" impossible for the eligibility check above.
 export const getCatchMeUpDigest = async (c: Context) => {
   try {
+    c.header("Cache-Control", "private, no-store");
     const me = c.get("user");
     const userDoc = await User.findById(me.id).select("catchMeUpSeenAt createdAt");
     if (!userDoc) return c.json({ error: "User not found" }, 404);
@@ -113,9 +120,16 @@ export const getCatchMeUpDigest = async (c: Context) => {
       });
     }
 
+    const through = new Date();
     const result = await forwardCatchMeUpDigest(me.id, since.toISOString());
 
-    if (!result) {
+    // A different device may have read or dismissed the report during generation.
+    const [reads, latest] = await Promise.all([
+      readMarkers(me.id, through),
+      User.findById(me.id).select("catchMeUpSeenAt"),
+    ]);
+    if (!result || !latest || reads.length ||
+        latest.catchMeUpSeenAt?.getTime() !== userDoc.catchMeUpSeenAt?.getTime()) {
       return c.json({
         digest: null,
         since: since.toISOString(),
@@ -129,17 +143,18 @@ export const getCatchMeUpDigest = async (c: Context) => {
     }
 
     return c.json({
-      digest: result.digest,
+      digest: result.totalMessageCount || result.dmHighlights?.length ? result.digest : null,
+      through: through.toISOString(),
       since: result.since,
       available: true,
       totalMessageCount: result.totalMessageCount,
       totalMentionCount: result.totalMentionCount,
       servers: result.servers,
       dmHighlights: result.dmHighlights ?? [],
-      reelHighlights: result.reelHighlights ?? [],
+      reelHighlights: [],
     });
-  } catch (error) {
-    console.error("Error building catch-me-up digest:", error);
+  } catch {
+    console.error("Error building catch-me-up digest");
     return c.json({ error: "Internal server error" }, 500);
   }
 };
@@ -150,16 +165,19 @@ export const getCatchMeUpDigest = async (c: Context) => {
 // its window silently consumed.
 export const ackCatchMeUpDigest = async (c: Context) => {
   try {
+    c.header("Cache-Control", "private, no-store");
     const me = c.get("user");
-    const userDoc = await User.findById(me.id).select("_id");
-    if (!userDoc) return c.json({ error: "User not found" }, 404);
-
-    userDoc.catchMeUpSeenAt = new Date();
-    await userDoc.save();
+    const body = await c.req.json().catch(() => ({}));
+    const through = new Date(body?.through ?? Date.now());
+    if (!Number.isFinite(through.getTime()) || through.getTime() > Date.now()) {
+      return c.json({ error: "Invalid digest timestamp" }, 400);
+    }
+    const updated = await User.updateOne({ _id: me.id }, { $max: { catchMeUpSeenAt: through } });
+    if (!updated.matchedCount) return c.json({ error: "User not found" }, 404);
 
     return c.json({ success: true });
-  } catch (error) {
-    console.error("Error acking catch-me-up digest:", error);
+  } catch {
+    console.error("Error acking catch-me-up digest");
     return c.json({ error: "Internal server error" }, 500);
   }
 };

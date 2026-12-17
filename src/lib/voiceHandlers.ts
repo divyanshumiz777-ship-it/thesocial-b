@@ -19,6 +19,7 @@ export function registerVoiceHandlers(
   // A leave or a newer join can overtake the asynchronous permission check.
   // Keep a token through session creation so stale consent prompts cannot leak.
   const attempts = new Map<string, symbol>();
+  const pending = new Map<string, ReturnType<VoiceLifecycle["canJoin"]>>();
   socket.on("webrtc:join", async (data: { channelId: string; resume?: boolean }) => {
     const channelId = data?.channelId;
     if (typeof channelId !== "string" || !channelId) return;
@@ -26,7 +27,15 @@ export function registerVoiceHandlers(
     const token = Symbol();
     attempts.set(channelId, token);
     const current = () => socket.connected && attempts.get(channelId) === token;
-    const access = await lifecycle.canJoin(channelId, userId);
+    // Share only in-flight checks on this socket. The latest join keeps its resume flag.
+    const check = pending.get(channelId) ?? lifecycle.canJoin(channelId, userId);
+    pending.set(channelId, check);
+    let access;
+    try {
+      access = await check;
+    } finally {
+      if (pending.get(channelId) === check) pending.delete(channelId);
+    }
     if (!current()) return;
     if (!access.allowed) {
       attempts.delete(channelId);
@@ -49,6 +58,7 @@ export function registerVoiceHandlers(
   socket.on("webrtc:leave", async (data: { channelId: string }) => {
     const channelId = data?.channelId;
     attempts.delete(channelId);
+    pending.delete(channelId);
     if (!voiceRooms.delete(channelId)) return;
     joinedRooms.delete(channelId);
     await socket.leave(channelId);

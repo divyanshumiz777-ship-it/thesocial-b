@@ -138,14 +138,13 @@ export const getNotifications = async (
   const unreadOnly = c.req.query("unreadOnly") === "true";
 
   try {
-    const query: any = inboxFilter(user.id);
-    if (unreadOnly) {
-      query.read = false;
-    }
+    const inbox = inboxFilter(user.id);
+    const unread = { ...inbox, read: false };
+    const query = unreadOnly ? unread : inbox;
 
     const skip = (page - 1) * limit;
 
-    const [notifications, total, unreadCount] = await Promise.all([
+    const [notifications, total, separateUnreadCount] = await Promise.all([
       Notification.find(query)
         .populate("sender", "name profilePic")
         .sort({ createdAt: -1 })
@@ -153,8 +152,9 @@ export const getNotifications = async (
         .limit(limit)
         .lean(),
       Notification.countDocuments(query),
-      Notification.countDocuments({ ...inboxFilter(user.id), read: false }),
+      unreadOnly ? undefined : Notification.countDocuments(unread),
     ]);
+    const unreadCount = separateUnreadCount ?? total;
 
     return c.json(
       {

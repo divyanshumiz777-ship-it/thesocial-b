@@ -60,3 +60,31 @@ describe("voice membership", () => {
     expect(lifecycle.endIfEmpty).toHaveBeenCalledWith("room");
   });
 });
+
+it("shares overlapping checks but reauthorizes after leave", async () => {
+  const { send, lifecycle } = setup();
+  await Promise.all([send("webrtc:join"), send("webrtc:join")]);
+  expect(lifecycle.canJoin).toHaveBeenCalledTimes(1);
+  expect(lifecycle.start).toHaveBeenCalledTimes(1);
+  await send("webrtc:leave");
+  await send("webrtc:join");
+  expect(lifecycle.canJoin).toHaveBeenCalledTimes(2);
+});
+
+it("ignores a stale grant after leave and a denied rejoin", async () => {
+  const { socket, lifecycle, send } = setup(false);
+  let grant!: () => void;
+  lifecycle.canJoin.mockImplementationOnce(() => new Promise(resolve => {
+    grant = () => resolve({ allowed: true, transcriptionEnabled: true });
+  }));
+  const stale = send("webrtc:join");
+  await send("webrtc:leave");
+  const retry = send("webrtc:join");
+  grant();
+  await Promise.all([stale, retry]);
+  expect(lifecycle.canJoin).toHaveBeenCalledTimes(2);
+  expect(socket.emit).toHaveBeenCalledWith("webrtc:join-denied", { channelId: "room" });
+  expect(socket.rooms.size).toBe(0);
+  expect(lifecycle.start).not.toHaveBeenCalled();
+  expect(lifecycle.warm).not.toHaveBeenCalled();
+});

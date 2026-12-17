@@ -140,6 +140,33 @@ async function notifyIncomingGroupCall(
   }
 }
 
+// Only validated start/join and rejoin paths grant this socket group-call access.
+// The adapter drops room membership across replicas on call end.
+const groupRooms = new WeakMap<Socket, Set<string>>();
+
+async function joinGroupRoom(socket: Socket, id: string) {
+  await socket.join(id);
+  const rooms = groupRooms.get(socket) ?? new Set<string>();
+  for (const previous of rooms) if (!socket.rooms.has(previous)) rooms.delete(previous);
+  rooms.add(id);
+  groupRooms.set(socket, rooms);
+}
+
+export function isGroupCallMember(socket: Socket, id: unknown): id is string {
+  return typeof id === "string" && groupRooms.get(socket)?.has(id) === true && socket.rooms.has(id);
+}
+
+export function canSignalRoom(
+  socket: Socket, userId: string, joinedRooms: ReadonlySet<string>,
+  voiceRooms: ReadonlySet<string>, id: unknown,
+): id is string {
+  if (typeof id !== "string" || !socket.rooms.has(id)) return false;
+  if (voiceRooms.has(id) || isGroupCallMember(socket, id)) return true;
+  // DM acceptance can join the caller from another replica. DM call IDs
+  // are Mongo IDs and are never tracked as ordinary application rooms.
+  return !joinedRooms.has(id) && id !== userId && id !== socket.id && /^[a-f0-9]{24}$/.test(id);
+}
+
 async function joinExistingCall(
   io: Server,
   socket: Socket,
@@ -152,7 +179,7 @@ async function joinExistingCall(
     existing.joinedParticipants.push(new mongoose.Types.ObjectId(userId));
     await existing.save();
   }
-  socket.join(groupCallId);
+  await joinGroupRoom(socket, groupCallId);
   // Deliberately NOT broadcasting webrtc:user-joined here — see this file's
   // header comment and groupCallMediaReady below. This joiner's own
   // getUserMedia()/useWebRTC listener registration hasn't necessarily
@@ -219,10 +246,13 @@ export async function startOrJoinGroupCall(
       // NOBODY rung, because joining an existing call never rings — so the
       // user sat alone in a dead call wondering why no one picked up. End it
       // and start a real one instead.
+      // Within the startup grace period, presence cannot change the decision.
+      const age = Date.now() - new Date(existing.startedAt).getTime();
+      if (!(age > MIN_AGE_BEFORE_DEAD_CHECK_MS)) {
+        return await joinExistingCall(io, socket, userId, existing);
+      }
       const present = await userIdsInRoom(io, existing._id.toString());
-      const live = existing.joinedParticipants.some((p) => present.has(p.toString()));
-      const oldEnough = Date.now() - new Date(existing.startedAt).getTime() > MIN_AGE_BEFORE_DEAD_CHECK_MS;
-      if (live || !oldEnough) {
+      if (existing.joinedParticipants.some((p) => present.has(p.toString()))) {
         return await joinExistingCall(io, socket, userId, existing);
       }
       console.log(`[groupCall] ending dead call ${existing._id} (nobody in its room) before starting a new one`);
@@ -256,7 +286,7 @@ export async function startOrJoinGroupCall(
     }
 
     const groupCallId = call._id.toString();
-    socket.join(groupCallId);
+    await joinGroupRoom(socket, groupCallId);
     socket.emit("group-call:joined", {
       groupCallId,
       groupId,
@@ -310,7 +340,7 @@ async function removeParticipant(
   if (!mongoose.Types.ObjectId.isValid(groupCallId)) return;
   try {
     const call = await GroupCall.findOneAndUpdate(
-      { _id: groupCallId, status: "active" },
+      { _id: groupCallId, status: "active", joinedParticipants: userId },
       { $pull: { joinedParticipants: userId } },
       { new: true },
     );
@@ -400,7 +430,7 @@ export function groupCallMediaReady(
   data: { groupCallId?: string },
 ): void {
   const groupCallId = data?.groupCallId;
-  if (!groupCallId || !socket.rooms.has(groupCallId)) return;
+  if (!isGroupCallMember(socket, groupCallId)) return;
   io.to(groupCallId).emit("webrtc:user-joined", { userId });
 }
 
@@ -420,7 +450,13 @@ export async function leaveGroupCall(
     ack?.({ ok: false });
     return;
   }
-  socket.leave(groupCallId);
+  if (!isGroupCallMember(socket, groupCallId)) {
+    // An acknowledged leave can be retried after the room is already gone.
+    ack?.({ ok: !socket.rooms.has(groupCallId) });
+    return;
+  }
+  groupRooms.get(socket)?.delete(groupCallId);
+  await socket.leave(groupCallId);
   cancelDisconnectGrace(groupCallId, userId);
   await removeParticipant(io, groupCallId, userId);
   ack?.({ ok: true });
@@ -507,9 +543,13 @@ export async function rejoinGroupCall(
         return null;
       }
     }
-    socket.join(groupCallId);
+    await joinGroupRoom(socket, groupCallId);
     cancelDisconnectGrace(groupCallId, userId);
     await redis.del(absentKey(groupCallId, userId)).catch(() => {});
+    if (!isGroupCallMember(socket, groupCallId)) {
+      ack?.({ ok: false });
+      return null;
+    }
     io.to(groupCallId).emit("webrtc:user-joined", { userId, resume: !wasRemoved });
     ack?.({ ok: true });
     return groupCallId;

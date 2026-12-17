@@ -566,9 +566,15 @@ export async function mediaReady(
     if (call.caller.toString() !== userId && call.callee.toString() !== userId) return;
 
     const readyKey = mediaReadyKey(callId);
-    await redis.sadd(readyKey, userId);
-    await redis.expire(readyKey, MEDIA_READY_TTL_SECONDS);
-    const readyMembers = await redis.smembers(readyKey);
+    // One Redis round trip, with no gap between creating the set and setting its TTL.
+    const results = await redis.multi()
+      .sadd(readyKey, userId)
+      .expire(readyKey, MEDIA_READY_TTL_SECONDS)
+      .smembers(readyKey)
+      .exec();
+    if (!results || results.some(([error]) => error)) return;
+    const readyMembers = results[2]?.[1];
+    if (!Array.isArray(readyMembers)) return;
 
     const bothReady =
       readyMembers.includes(call.caller.toString()) && readyMembers.includes(call.callee.toString());

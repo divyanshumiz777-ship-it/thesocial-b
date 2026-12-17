@@ -17,15 +17,6 @@ const CLOUDFLARE_TURN_TTL_SECONDS = 86_400; // 24h — comfortably covers any si
 // being indistinguishable from a dead backend.
 const CLOUDFLARE_FETCH_TIMEOUT_MS = 6_000;
 
-// The empty list is a degraded answer ("no TURN right now"), not a result:
-// marked no-store so the response cache (cacheMiddleware) never replays it.
-// Cached, a single transient Cloudflare failure made every call that user
-// started for the next 60s STUN-only — calls that connect but carry no
-// media across restrictive NATs.
-const noTurn = (c: Context) => {
-  c.header("Cache-Control", "no-store");
-  return c.json({ iceServers: [] });
-};
 
 /**
  * Fresh short-lived ICE servers from Cloudflare, or [] when TURN isn't
@@ -56,19 +47,20 @@ export async function fetchIceServers(): Promise<unknown[]> {
       },
     );
     if (!res.ok) {
-      console.error(`getTurnCredentials: Cloudflare returned ${res.status}`, await res.text());
+      console.error(`getTurnCredentials: Cloudflare returned ${res.status}`);
+      void res.body?.cancel().catch(() => {});
       return [];
     }
     const data = await res.json();
-    console.log(`getTurnCredentials: fetched ${data.iceServers?.length ?? 0} ICE server entries from Cloudflare`);
     return Array.isArray(data.iceServers) ? data.iceServers : [];
-  } catch (err) {
-    console.error("getTurnCredentials: request to Cloudflare failed:", err);
+  } catch {
+    console.error("getTurnCredentials: request to Cloudflare failed");
     return [];
   }
 }
 
 export const getTurnCredentials = async (c: Context) => {
   const iceServers = await fetchIceServers();
-  return iceServers.length ? c.json({ iceServers }) : noTurn(c);
+  c.header("Cache-Control", "private, no-store");
+  return c.json({ iceServers });
 };

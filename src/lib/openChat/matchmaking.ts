@@ -1,5 +1,5 @@
 import type Redis from "ioredis";
-import { ANY_TAG, openKeys, WAITING_TTL_S, type OpenMode } from "./openKeys.ts";
+import { ANY_TAG, openKeys, recentTtlSeconds, WAITING_TTL_S, type OpenMode } from "./openKeys.ts";
 
 /**
  * Open Chat matchmaking on Redis (CLAUDE.md §6.5).
@@ -55,6 +55,7 @@ export async function enqueue(redis: Redis, entry: WaitingEntry, includeGeneral:
     tags: JSON.stringify(entry.tags),
     socketId: entry.socketId,
     joinedAt: String(entry.joinedAt),
+    general: includeGeneral || !entry.tags.length ? "1" : "0",
   });
   tx.expire(openKeys.waiting(entry.userId), WAITING_TTL_S);
   for (const tag of entry.tags) {
@@ -75,6 +76,7 @@ export async function refreshWaiting(redis: Redis, entry: WaitingEntry, addGener
     if ARGV[4] == '1' then
       redis.call('LREM', KEYS[2], 0, ARGV[2])
       redis.call('RPUSH', KEYS[2], ARGV[2])
+      redis.call('HSET', KEYS[1], 'general', '1')
     end
     return redis.call('EXPIRE', KEYS[1], ARGV[3])
   `, 2, openKeys.waiting(entry.userId), openKeys.queue(entry.mode, ANY_TAG),
@@ -82,16 +84,17 @@ export async function refreshWaiting(redis: Redis, entry: WaitingEntry, addGener
   return result === 1;
 }
 
-export async function dequeue(redis: Redis, userId: string, mode: OpenMode, tags: string[], socketId = ""): Promise<void> {
+export async function dequeue(redis: Redis, userId: string, mode: OpenMode, tags: string[], socketId = "", claimed = false): Promise<void> {
   // A delayed disconnect or match cleanup must not remove a newer device's wait.
   const keys = [openKeys.waiting(userId), ...[...tags, ANY_TAG].map(t => openKeys.queue(mode, t))];
   await redis.eval(`
     local owner = redis.call('HGET', KEYS[1], 'socketId')
+    if owner and ARGV[3] == '1' then return 0 end
     if owner and ARGV[2] ~= '' and owner ~= ARGV[2] then return 0 end
     redis.call('DEL', KEYS[1])
     for i = 2, #KEYS do redis.call('LREM', KEYS[i], 0, ARGV[1]) end
     return 1
-  `, keys.length, ...keys, userId, socketId);
+  `, keys.length, ...keys, userId, socketId, claimed ? "1" : "0");
 }
 
 export async function getWaiting(redis: Redis, userId: string): Promise<WaitingEntry | null> {
@@ -113,9 +116,67 @@ export async function claimPair(
   return ea && eb ? [ea, eb] : null;
 }
 
+// Read a circular page against one queue snapshot. Spread initial probes across
+// busy queues, then walk consecutive pages. A shrinking queue wraps immediately.
+const PAGE_LUA = `
+local n = redis.call('LLEN', KEYS[1])
+if n == 0 then return {0, 0} end
+local count = math.min(n, tonumber(ARGV[1]))
+local start = tonumber(ARGV[2])
+if start < 0 then
+  start = n > 3 and math.floor(n * tonumber(ARGV[3])) or 0
+end
+start = start % n
+local ids = redis.call('LRANGE', KEYS[1], start, start + count - 1)
+if #ids < count then
+  local rest = redis.call('LRANGE', KEYS[1], 0, count - #ids - 1)
+  for _, id in ipairs(rest) do table.insert(ids, id) end
+end
+local page = {(start + count) % n, n}
+for _, id in ipairs(ids) do
+  if id ~= ARGV[5] then
+    local hash = redis.call('HGETALL', ARGV[4] .. id)
+    if #hash == 0 then
+      redis.call('LREM', KEYS[1], 0, id)
+    else
+      table.insert(page, {id, hash})
+    end
+  end
+end
+return page
+`;
+
+// Try the whole approved page atomically. A lost race costs no extra round
+// trip. Socket and join time bind approval to the exact searches inspected.
+const CLAIM_PAGE_LUA = `
+local function current(index)
+  local j = index * 3
+  local h = redis.call('HMGET', KEYS[index*2+1], 'socketId', 'joinedAt', 'mode')
+  return h[1] == ARGV[j+3] and h[2] == ARGV[j+4] and h[3] == ARGV[1]
+end
+if not current(0) then return -1 end
+for index = 1, #KEYS/2 - 1 do
+  if current(index) and (ARGV[2] == '0' or
+    (redis.call('SISMEMBER', KEYS[2], ARGV[5 + index*3]) == 0 and
+     redis.call('SISMEMBER', KEYS[index*2+2], ARGV[5]) == 0)) then
+    redis.call('DEL', KEYS[1], KEYS[index*2+1])
+    return index
+  end
+end
+return 0
+`;
+
+/** Briefly accelerate paging, then back off for persistently incompatible queues. */
+export function matchRetryDelay(consecutiveMisses: number, fallbackDue: boolean): number {
+  const fast = fallbackDue || (consecutiveMisses > 0 && consecutiveMisses <= 3);
+  return fast ? 200 + Math.random() * 300 : 2000 + Math.random() * 1000;
+}
+
 export interface FindPartnerOptions {
+  onContention?: () => void;
   /** May these two be paired? (not blocked, not recently paired, ...) */
-  compatible: (me: WaitingEntry, otherId: string) => Promise<boolean>;
+  compatible?: (me: WaitingEntry, otherId: string) => Promise<boolean>;
+  compatiblePage?: (me: WaitingEntry, ids: string[]) => Promise<Set<string>>;
   scanLimit?: number;
   offsets?: Map<string, number>;
 }
@@ -130,39 +191,46 @@ export async function findAndClaimPartner(
   useGeneral: boolean,
   opts: FindPartnerOptions,
 ): Promise<[WaitingEntry, WaitingEntry] | null> {
-  const queues = me.tags.map((t) => openKeys.queue(me.mode, t));
-  if (useGeneral || me.tags.length === 0) queues.push(openKeys.queue(me.mode, ANY_TAG));
-  const limit = opts.scanLimit ?? 50;
+  const tags = new Set(me.tags);
+  if (useGeneral || !tags.size) tags.add(ANY_TAG);
+  const limit = Math.max(1, Math.min(50, Math.floor(opts.scanLimit ?? 8) || 1));
   const tried = new Set<string>([me.userId]);
-  for (const q of queues) {
-    // Advance each queue independently so an incompatible prefix cannot starve later users.
-    const start = opts.offsets?.get(q) ?? 0;
-    const ids = await redis.lrange(q, start, start + limit - 1);
-    opts.offsets?.set(q, ids.length === limit ? start + limit : 0);
-    for (const otherId of ids) {
-      if (tried.has(otherId)) continue;
-      tried.add(otherId);
-      const other = await getWaiting(redis, otherId);
-      if (!other) {
-        await redis.eval(`
-          if redis.call('EXISTS', KEYS[1]) == 0 then redis.call('LREM', KEYS[2], 0, ARGV[1]) end
-        `, 2, openKeys.waiting(otherId), q, otherId);
-        continue;
-      }
-      if (other.mode !== me.mode) continue;
-      if (!(await opts.compatible(me, otherId))) continue;
-      const pair = await claimPair(redis, me.userId, otherId, me.socketId, other.socketId);
-      if (pair) {
-        // Best-effort queue cleanup; stale ids are skipped anyway.
-        await Promise.allSettled([
-          dequeue(redis, me.userId, me.mode, me.tags, me.socketId),
-          dequeue(redis, otherId, other.mode, other.tags, other.socketId),
-        ]);
-        return pair;
-      }
-      // I was claimed by someone else, or they were — stop if it was me.
-      if (!(await redis.exists(openKeys.waiting(me.userId)))) return null;
+  for (const tag of tags) {
+    const q = openKeys.queue(me.mode, tag);
+    const [next, size, ...rows] = await redis.eval(
+      PAGE_LUA, 1, q, limit, opts.offsets?.get(q) ?? -1, Math.random(), openKeys.waiting(""), me.userId,
+    ) as [number, number, ...[string, string[]][]];
+    opts.offsets?.set(q, next);
+    if (size > limit) opts.onContention?.();
+    const candidates: WaitingEntry[] = [];
+    for (const [id, flat] of rows) {
+      if (tried.has(id)) continue;
+      const other = hashToEntry(id, flat);
+      if (!other || other.mode !== me.mode) continue;
+      const general = flat.findIndex((key, i) => i % 2 === 0 && key === "general");
+      if (tag === ANY_TAG ? general >= 0 && flat[general + 1] === "0" : !other.tags.includes(tag)) continue;
+      tried.add(id);
+      candidates.push(other);
     }
+    if (!candidates.length) continue;
+    const allowed = await opts.compatiblePage?.(me, candidates.map(c => c.userId));
+    const approved: WaitingEntry[] = [];
+    for (const c of candidates) {
+      if (allowed ? allowed.has(c.userId) : await opts.compatible?.(me, c.userId)) approved.push(c);
+    }
+    if (!approved.length) continue;
+    const entries = [me, ...approved];
+    const keys = entries.flatMap(e => [openKeys.waiting(e.userId), openKeys.recent(e.userId)]);
+    const result = await redis.eval(CLAIM_PAGE_LUA, keys.length, ...keys, me.mode, recentTtlSeconds(),
+      ...entries.flatMap(e => [e.socketId, String(e.joinedAt), e.userId])) as number;
+    if (result < 0) return null;
+    if (!result) {
+      opts.onContention?.();
+      continue;
+    }
+    const pair: [WaitingEntry, WaitingEntry] = [me, entries[result]];
+    await Promise.allSettled(pair.map(e => dequeue(redis, e.userId, e.mode, e.tags, e.socketId, true)));
+    return pair;
   }
   return null;
 }

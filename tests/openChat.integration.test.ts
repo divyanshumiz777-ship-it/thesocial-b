@@ -366,6 +366,19 @@ describe("open chat sessions", () => {
     }
   });
 
+  live("pair creation increments both quotas without extending an existing window", async () => {
+    const a = await makeClient(), b = await makeClient();
+    const existing = openKeys.sessionCount(a.userId);
+    const fresh = openKeys.sessionCount(b.userId);
+    await redis.set(existing, "2", "EX", 90);
+    await a.join();
+    await b.join();
+    expect(await redis.mget(existing, fresh)).toEqual(["3", "1"]);
+    expect(await redis.ttl(existing)).toBeGreaterThan(0);
+    expect(await redis.ttl(existing)).toBeLessThanOrEqual(90);
+    expect(await redis.ttl(fresh)).toBeGreaterThan(3500);
+  });
+
   live("Next ends the session for the partner and requeues the user", async () => {
     const { a, b, sessionId } = await matchedPair();
     expect(await b.socket.fire(E.OPEN_NEXT, { sessionId })).toEqual({ ok: true });
@@ -431,6 +444,17 @@ describe("open chat sessions", () => {
     await a.join([tag]);
     await b.join([tag]);
     expect(sent.filter((s) => s.event === E.OPEN_MATCHED)).toHaveLength(0);
+  });
+
+  live("a waiting user who blocked the newcomer is skipped", async () => {
+    const tag = `t${run}-reverse`;
+    tags.push(tag);
+    const a = await makeClient();
+    const b = await makeClient();
+    await User.updateOne({ _id: a.userId }, { $addToSet: { blockedUsers: new mongoose.Types.ObjectId(b.userId) } });
+    await a.join([tag]);
+    await b.join([tag]);
+    expect(sent.filter(s => s.event === E.OPEN_MATCHED)).toHaveLength(0);
   });
 
   live("three reports from different people put the reported user on cooldown", async () => {

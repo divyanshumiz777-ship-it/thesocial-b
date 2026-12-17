@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("../src/models/User.ts", () => ({
-  default: { findById: vi.fn() },
+  default: { findById: vi.fn(), updateOne: vi.fn() },
 }));
 vi.mock("../src/models/DiscordServer.ts", () => ({
   default: { find: vi.fn() },
@@ -40,6 +40,10 @@ import {
   ackCatchMeUpDigest,
 } from "../src/controllers/digestController.ts";
 
+const markers = vi.hoisted(() => vi.fn());
+vi.mock("../src/models/ChannelReadStatus.ts", () => ({ default: { find: markers } }));
+vi.mock("../src/models/ConversationReadStatus.ts", () => ({ default: { find: markers } }));
+
 const ME = "507f1f77bcf86cd799439001";
 
 function selectResolves(value: any) {
@@ -53,6 +57,8 @@ function distinctResolves(value: any[]) {
 function mockContext() {
   const calls: { body: any; status: number }[] = [];
   const c: any = {
+    header: vi.fn(),
+    req: { json: async () => ({ through: "2025-01-01" }) },
     get: (key: string) => (key === "user" ? { id: ME } : undefined),
     json: (body: any, status = 200) => {
       calls.push({ body, status });
@@ -64,6 +70,7 @@ function mockContext() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  markers.mockReturnValue({ select: () => ({ lean: async () => [] }) });
   (DiscordServer.find as any).mockReturnValue(distinctResolves([]));
   (Conversation.find as any).mockReturnValue(distinctResolves([]));
   (Group.find as any).mockReturnValue(distinctResolves([]));
@@ -129,6 +136,9 @@ describe("getCatchMeUpEligibility", () => {
     const { c, calls } = mockContext();
     await getCatchMeUpEligibility(c);
 
+    expect(Message.exists).toHaveBeenCalledWith(expect.objectContaining({
+      sender: { $ne: ME }, deletedFor: { $ne: ME }, "readBy.user": { $ne: ME },
+    }));
     expect(calls[0].body.eligible).toBe(true);
     expect(calls[0].body).toHaveProperty("since");
   });
@@ -175,15 +185,23 @@ describe("getCatchMeUpDigest — no longer mutates state on GET", () => {
 });
 
 describe("ackCatchMeUpDigest", () => {
-  it("advances catchMeUpSeenAt and saves", async () => {
-    const userDoc: any = { catchMeUpSeenAt: null, save: vi.fn().mockResolvedValue(true) };
-    (User.findById as any).mockReturnValue(selectResolves(userDoc));
-
+  it("persists only through the snapshot and cannot regress", async () => {
+    (User.updateOne as any).mockResolvedValue({ matchedCount: 1 });
     const { c, calls } = mockContext();
     await ackCatchMeUpDigest(c);
-
-    expect(userDoc.catchMeUpSeenAt).toBeInstanceOf(Date);
-    expect(userDoc.save).toHaveBeenCalled();
+    expect(User.updateOne).toHaveBeenCalledWith({ _id: ME }, {
+      $max: { catchMeUpSeenAt: new Date("2025-01-01") },
+    });
     expect(calls[0].body).toEqual({ success: true });
   });
+});
+
+it("drops a report read during generation", async () => {
+  (User.findById as any).mockReturnValue(selectResolves({}));
+  (isChatServiceEnabled as any).mockReturnValue(true);
+  (forwardCatchMeUpDigest as any).mockResolvedValue({ digest: "old", totalMessageCount: 1 });
+  markers.mockReturnValueOnce({ select: () => ({ lean: async () => [{ channel: "c", lastReadAt: new Date() }] }) });
+  const { c, calls } = mockContext();
+  await getCatchMeUpDigest(c);
+  expect(calls[0].body).toMatchObject({ available: false, digest: null });
 });

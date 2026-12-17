@@ -6,9 +6,10 @@ import UserReport, { REPORT_REASONS, type ReportReason } from "../../models/User
 import OpenSession from "../../models/OpenSession.ts";
 import { fetchIceServers } from "../../controllers/webrtcController.ts";
 import { PLATFORM_EVENTS as E } from "../../constants/platformEvents.ts";
-import { loadPlatformUser, userIsAdult } from "../../middleware/platformGuards.ts";
+import { type PlatformUser, userIsAdult } from "../../middleware/platformGuards.ts";
+import { batchById } from "./lookup.ts";
 import { normalizeInterests } from "../../controllers/collegeController.ts";
-import { getWaiting, dequeue, enqueue, findAndClaimPartner, refreshWaiting, type WaitingEntry } from "./matchmaking.ts";
+import { getWaiting, dequeue, enqueue, findAndClaimPartner, matchRetryDelay, refreshWaiting, type WaitingEntry } from "./matchmaking.ts";
 import {
   GENERAL_FALLBACK_MS,
   MAX_MESSAGE_LENGTH,
@@ -88,19 +89,38 @@ async function isBlockedEitherWay(a: string, b: string): Promise<boolean> {
   return !!hit;
 }
 
-async function compatible(me: WaitingEntry, otherId: string): Promise<boolean> {
-  if (recentTtlSeconds() > 0 && (await redis.sismember(openKeys.recent(me.userId), otherId))) return false;
-  return !(await isBlockedEitherWay(me.userId, otherId));
+async function compatiblePage(me: WaitingEntry, ids: string[]): Promise<Set<string>> {
+  const allowed = new Set<string>();
+  if (!mongoose.isObjectIdOrHexString(me.userId)) return allowed;
+  const mine = new mongoose.Types.ObjectId(me.userId);
+  const peers = ids.filter(id => mongoose.isObjectIdOrHexString(id)).map(id => new mongoose.Types.ObjectId(id));
+  if (!peers.length) return allowed;
+
+  // Only return blocks relevant to this page. Missing accounts fail closed.
+  const rows = await User.aggregate<{ _id: mongoose.Types.ObjectId; blocked: mongoose.Types.ObjectId[] }>([
+    { $match: { _id: { $in: [mine, ...peers] } } },
+    { $project: { blocked: { $setIntersection: [
+      { $ifNull: ["$blockedUsers", []] }, { $cond: [{ $eq: ["$_id", mine] }, peers, [mine]] },
+    ] } } },
+  ]);
+  const self = rows.find(row => row._id.equals(mine));
+  if (!self) return allowed;
+  const excluded = new Set(self.blocked.map(String));
+  for (const row of rows) {
+    if (row !== self && !row.blocked.length && !excluded.has(String(row._id))) allowed.add(String(row._id));
+  }
+  return allowed;
 }
 
 /** Per-socket waiting state; timers live on the instance holding the socket. */
 interface LocalWait {
   entry: WaitingEntry;
   fallbackTimer?: ReturnType<typeof setTimeout>;
-  retryTimer?: ReturnType<typeof setInterval>;
+  retryTimer?: ReturnType<typeof setTimeout>;
   offsets: Map<string, number>;
   inGeneral: boolean;
   busy: boolean;
+  crowdedMisses: number;
 }
 const localWaits = new Map<string, LocalWait>(); // socketId → wait
 
@@ -108,7 +128,7 @@ function clearLocalWait(socketId: string) {
   const w = localWaits.get(socketId);
   if (!w) return;
   if (w.fallbackTimer) clearTimeout(w.fallbackTimer);
-  if (w.retryTimer) clearInterval(w.retryTimer);
+  if (w.retryTimer) clearTimeout(w.retryTimer);
   localWaits.delete(socketId);
 }
 
@@ -147,8 +167,18 @@ async function startSession(io: Server, a: WaitingEntry, b: WaitingEntry): Promi
       .sadd(openKeys.recent(b.userId), a.userId)
       .expire(openKeys.recent(b.userId), recentTtl);
   }
-  await tx.exec();
-  await Promise.all([bumpCounter(openKeys.sessionCount(a.userId), 3600), bumpCounter(openKeys.sessionCount(b.userId), 3600)]);
+  // Count both sides in the session transaction. Keep each user's original
+  // fixed window even when the pair have different first-session times.
+  tx.eval(`
+    for i = 1, 2 do
+      if redis.call('INCR', KEYS[i]) == 1 then
+        redis.call('EXPIRE', KEYS[i], 3600)
+      end
+    end
+    return 1
+  `, 2, openKeys.sessionCount(a.userId), openKeys.sessionCount(b.userId));
+  const committed = await tx.exec();
+  if (!committed || committed.some(([error]) => error)) throw new Error("Session transaction failed");
 
   clearLocalWait(a.socketId);
   clearLocalWait(b.socketId);
@@ -166,26 +196,31 @@ async function startSession(io: Server, a: WaitingEntry, b: WaitingEntry): Promi
   await sendMatch(io, sessionId, a, b);
 }
 
+type Eligibility = Pick<PlatformUser, "_id" | "dob" | "ageVerified18" | "accountStatus">;
+const eligibility = batchById<Eligibility>(ids =>
+  User.find({ _id: { $in: ids } }).select("dob ageVerified18 accountStatus").lean<Eligibility[]>().exec());
+const displayName = batchById<Pick<PlatformUser, "_id" | "nickname">>(ids =>
+  User.find({ _id: { $in: ids } }).select("nickname").lean().exec());
+
 async function sendMatch(io: Server, sessionId: string, a: WaitingEntry, b: WaitingEntry, only?: Side) {
-  const [users, iceServers] = await Promise.all([
-    User.find({ _id: { $in: [a.userId, b.userId] } }).select("nickname").lean(),
+  const [userA, userB, iceServers] = await Promise.all([
+    displayName(a.userId), displayName(b.userId),
     a.mode === "video" ? fetchIceServers() : Promise.resolve([]),
   ]);
-  const nickname = (id: string) => users.find(u => String(u._id) === id)?.nickname?.trim() || "Stranger";
   if (!(await redis.exists(openKeys.session(sessionId)))) return;
   // The user whose join found the match places the call.
   if (only !== "B") io.to(a.socketId).emit(E.OPEN_MATCHED, {
     sessionId,
     mode: a.mode,
     role: "caller",
-    partner: { nickname: nickname(b.userId), tags: b.tags },
+    partner: { nickname: userB?.nickname?.trim() || "Stranger", tags: b.tags },
     iceServers,
   });
   if (only !== "A") io.to(b.socketId).emit(E.OPEN_MATCHED, {
     sessionId,
     mode: b.mode,
     role: "callee",
-    partner: { nickname: nickname(a.userId), tags: a.tags },
+    partner: { nickname: userA?.nickname?.trim() || "Stranger", tags: a.tags },
     iceServers,
   });
 }
@@ -237,6 +272,8 @@ async function tryMatch(io: Server, socketId: string): Promise<void> {
   const w = localWaits.get(socketId);
   if (!w || w.busy) return;
   w.busy = true;
+  if (w.retryTimer) clearTimeout(w.retryTimer);
+  let retrySoon = false;
   try {
     const fallback = !w.inGeneral && Date.now() - w.entry.joinedAt >= GENERAL_FALLBACK_MS;
     if (!(await refreshWaiting(redis, w.entry, fallback))) {
@@ -245,12 +282,21 @@ async function tryMatch(io: Server, socketId: string): Promise<void> {
     }
     if (localWaits.get(socketId) !== w) return;
     if (fallback) w.inGeneral = true;
-    const pair = await findAndClaimPartner(redis, w.entry, w.inGeneral, { compatible, offsets: w.offsets });
+    const pair = await findAndClaimPartner(redis, w.entry, w.inGeneral, {
+      compatiblePage, offsets: w.offsets, onContention: () => { retrySoon = true; },
+    });
     if (pair) await startSession(io, pair[0], pair[1]);
   } catch (err) {
     console.error("[open] matching failed:", (err as Error).message);
   } finally {
     w.busy = false;
+    if (localWaits.get(socketId) === w) {
+      // A scan can straddle the fallback timer while busy. Catch up promptly.
+      const due = !w.inGeneral && Date.now() - w.entry.joinedAt >= GENERAL_FALLBACK_MS;
+      w.crowdedMisses = retrySoon ? w.crowdedMisses + 1 : 0;
+      const delay = matchRetryDelay(w.crowdedMisses, due);
+      w.retryTimer = setTimeout(() => void tryMatch(io, socketId), delay);
+    }
   }
 }
 
@@ -300,16 +346,13 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
       clearLocalWait(oldId);
       io.to(oldId).emit(E.OPEN_ERROR, { code: "MOVED", message: "Open Chat is searching on your other device." });
     }
-    const wait: LocalWait = { entry, offsets: new Map(), inGeneral: tags.length === 0, busy: false };
+    const wait: LocalWait = { entry, offsets: new Map(), inGeneral: tags.length === 0, busy: false, crowdedMisses: 0 };
     localWaits.set(socket.id, wait);
     if (!wait.inGeneral) {
       wait.fallbackTimer = setTimeout(() => {
         if (localWaits.get(socket.id) === wait) void tryMatch(io, socket.id);
       }, GENERAL_FALLBACK_MS);
     }
-    // Retry while waiting: someone compatible may have joined a queue this
-    // user scanned before they arrived. Also keeps the waiting TTL fresh.
-    wait.retryTimer = setInterval(() => void tryMatch(io, socket.id), 3_000);
     socket.emit(E.OPEN_WAITING, { mode, tags });
     await tryMatch(io, socket.id);
   }
@@ -322,7 +365,10 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
       if (mode === "video" && !openVideoEnabled()) return fail(cb, "VIDEO_DISABLED", "Video chat is turned off right now.");
       const tags = (normalizeInterests(Array.isArray(data?.tags) ? data!.tags : []) ?? []).slice(0, MAX_TAGS);
 
-      const u = await loadPlatformUser(userId);
+      // Only the guard fields are needed here. Avoid transferring potentially
+      // large friend/block lists on every join or reconnect.
+      if (!mongoose.Types.ObjectId.isValid(userId)) return fail(cb, "UNAUTHORIZED", "Sign in again.");
+      const u = await eligibility(userId);
       if (!u || (u.accountStatus ?? "active") !== "active") return fail(cb, "UNAUTHORIZED", "Sign in again.");
       if (!u.dob) return fail(cb, "DOB_REQUIRED", "Add your date of birth to use Open Chat.");
       if (!userIsAdult(u)) return fail(cb, "UNDER_18", "Open Chat is only for people 18 and over.");
@@ -349,10 +395,9 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
         }
       }
 
-      const [sessions, reported] = await Promise.all([
-        redis.get(openKeys.sessionCount(userId)),
-        redis.get(openKeys.reportedCount(userId)),
-      ]);
+      const [sessions, reported] = await redis.mget(
+        openKeys.sessionCount(userId), openKeys.reportedCount(userId),
+      );
       if (Number(sessions ?? 0) >= MAX_SESSIONS_PER_HOUR) {
         return fail(cb, "RATE_LIMITED", "You've started a lot of chats. Take a short break and try again.");
       }
@@ -446,21 +491,36 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
     io.to(s.userB).emit("friend_request_accepted", { newFriend: view(s.userA), source: "open" });
   });
 
+  // Read only routing fields for each relay. Never cache authorization:
+  // a leave, skip or device switch must take effect on the next event.
+  async function relayTarget(id: unknown, videoOnly = false) {
+    if (typeof id !== "string" || !SESSION_ID_RE.test(id)) return null;
+    try {
+      const [userA, socketA, userB, socketB, mode] = await redis.hmget(
+        openKeys.session(id), "userA", "socketA", "userB", "socketB", "mode",
+      );
+      if (!userA || !userB || !socketA || !socketB || (videoOnly && mode !== "video")) return null;
+      const side = sideOf({ userA, socketA, userB, socketB }, userId, socket.id);
+      return side ? { id, target: side === "A" ? socketB : socketA } : null;
+    } catch {
+      return null;
+    }
+  }
+
   socket.on(E.OPEN_MESSAGE, async (data: { sessionId?: unknown; text?: unknown } | undefined) => {
     if (typeof data?.text !== "string") return;
     const text = data.text.trim().slice(0, MAX_MESSAGE_LENGTH);
     if (!text) return;
-    const mine = await mySession(data.sessionId);
+    const mine = await relayTarget(data.sessionId);
     if (!mine) return;
-    const partnerSocket = mine.side === "A" ? mine.s.socketB : mine.s.socketA;
     // Relayed only — never stored, never logged.
-    io.to(partnerSocket).emit(E.OPEN_MESSAGE, { sessionId: mine.id, text, at: Date.now() });
+    io.to(mine.target).emit(E.OPEN_MESSAGE, { sessionId: mine.id, text, at: Date.now() });
   });
 
   socket.on(E.OPEN_TYPING, async (data: { sessionId?: unknown } | undefined) => {
-    const mine = await mySession(data?.sessionId);
+    const mine = await relayTarget(data?.sessionId);
     if (!mine) return;
-    io.to(mine.side === "A" ? mine.s.socketB : mine.s.socketA).emit(E.OPEN_TYPING, { sessionId: mine.id });
+    io.to(mine.target).emit(E.OPEN_TYPING, { sessionId: mine.id });
   });
 
   // Report = instant skip + block + moderation ticket (CLAUDE.md §6.5).
@@ -501,13 +561,13 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
   // WebRTC signaling: relayed to the partner's socket only. Never logged.
   for (const ev of [E.RTC_OFFER, E.RTC_ANSWER, E.RTC_ICE] as const) {
     socket.on(ev, async (data: { sessionId?: unknown; sdp?: unknown; candidate?: unknown } | undefined) => {
-      const mine = await mySession(data?.sessionId);
-      if (!mine || mine.s.mode !== "video") return;
+      const mine = await relayTarget(data?.sessionId, true);
+      if (!mine) return;
       const payload =
         ev === E.RTC_ICE
           ? { sessionId: mine.id, candidate: data?.candidate ?? null }
           : { sessionId: mine.id, sdp: data?.sdp ?? null };
-      io.to(mine.side === "A" ? mine.s.socketB : mine.s.socketA).emit(ev, payload);
+      io.to(mine.target).emit(ev, payload);
     });
   }
 

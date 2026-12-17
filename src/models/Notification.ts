@@ -117,6 +117,9 @@ const NotificationSchema = new Schema<INotification>(
 );
 
 NotificationSchema.index({ recipient: 1, read: 1, createdAt: -1 });
+// Count unread items while excluding historical voice recaps by type.
+// Keep the createdAt index above for ordered unread pages.
+NotificationSchema.index({ recipient: 1, read: 1, type: 1 });
 // The default (not unread-only) list is { recipient } sorted by createdAt.
 // The index above can't produce that order without a bound on `read`, so
 // every page fetched and sorted ALL of the recipient's notifications.

@@ -1,3 +1,4 @@
+import { createPresence, type PresenceStatus } from "./lib/presence.ts";
 import "dotenv/config";
 import { registerVoiceHandlers } from "./lib/voiceHandlers.ts";
 import SupportTicket from "./models/SupportTicket.ts";
@@ -48,6 +49,8 @@ import {
   leaveGroupCall as leaveGroupCallService,
   leaveGroupCallOnDisconnect,
   groupCallMediaReady,
+  canSignalRoom,
+  isGroupCallMember,
   rejoinGroupCall,
   startGroupCallReaper,
 } from "./lib/groupCallService.ts";
@@ -169,8 +172,8 @@ async function startServer() {
       // genuinely can't do WebSocket.
       transports: ["websocket", "polling"],
       // Tune for production
-      pingTimeout: 30_000,
-      pingInterval: 25_000,
+      pingTimeout: 15_000,
+      pingInterval: 10_000,
       connectTimeout: 20_000,
     });
 
@@ -258,18 +261,15 @@ async function startServer() {
 
     // ── Shared state ─────────────────────────────────────────────────────────
 
-    type PresenceStatus = "online" | "idle" | "dnd";
-
-    interface PresenceEntry {
-      /** number of connected sockets for this user (multi-tab/device support) */
-      count: number;
-      status: PresenceStatus;
-      /** pending "broadcast offline" timer, cancelled on reconnect within the grace period */
-      offlineTimer: ReturnType<typeof setTimeout> | null;
-    }
-
-    /** userId → presence entry. Never marks offline immediately — see markOffline. */
-    const onlineUsers = new Map<string, PresenceEntry>();
+    const { onlineUsers, updatePresence } = createPresence(
+      (payload) => io.emit("presence:update", payload),
+      async (userId, lastSeen) => {
+        await User.updateOne(
+          { _id: userId },
+          { $max: { lastSeen, lastDisconnectedAt: lastSeen } },
+        );
+      },
+    );
 
     /** sessionId → set of userIds who have explicitly told the server they
      * consent to transcription for that voice session. In-memory, matching
@@ -287,25 +287,6 @@ async function startServer() {
     const MAX_AUDIO_CHUNK_BASE64 = 1_500_000; // ~1.1MB of audio, far above a 4s chunk
     const MIN_AUDIO_CHUNK_INTERVAL_MS = 1_000;
 
-    /** How long to wait after a user's last socket disconnects before
-     * broadcasting them offline. Covers transient network drops, page
-     * refreshes, and (now largely eliminated, but kept as defense in depth)
-     * a client-side reconnect whose new "connect" hasn't landed yet when the
-     * old socket's "disconnect" is processed.
-     *
-     * Was 45s (see realtime-architecture-p0 memory) — sized to survive a now
-     * root-cause-fixed bug that reconnected the socket on every session
-     * check. An explicit sign-out (user:logout) and a tab/browser close
-     * (the pagehide → /api/v1/presence/offline → forced disconnect path,
-     * reported as reason "server namespace disconnect") both already skip
-     * this window entirely via markOffline's `immediate` flag — this value
-     * now only matters for a genuine unannounced drop (refresh, brief
-     * network blip, or a hard crash pagehide never got to fire for), so it
-     * no longer needs to be nearly a minute long.
-     */
-    const OFFLINE_GRACE_MS = 8_000;
-
-    /** `${roomId}-${userId}` → timeout handle for auto-stop-typing */
     const typingTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -597,84 +578,6 @@ async function startServer() {
       }
     };
 
-    const markOnline = (userId: string) => {
-      const entry = onlineUsers.get(userId);
-      if (entry) {
-        // Another tab/device for the same user, or a reconnect that beat
-        // the grace-period timer — cancel any pending offline broadcast.
-        if (entry.offlineTimer) {
-          clearTimeout(entry.offlineTimer);
-          entry.offlineTimer = null;
-        }
-        entry.count += 1;
-        return;
-      }
-      onlineUsers.set(userId, { count: 1, status: "online", offlineTimer: null });
-      io.emit("presence:update", {
-        userId,
-        online: true,
-        status: "online",
-        ts: Date.now(),
-      });
-    };
-
-    const finalizeOffline = async (userId: string) => {
-      onlineUsers.delete(userId);
-      const lastSeen = new Date();
-      // No lastSeen here: this goes to EVERY connected client, so it can't
-      // honour the user's "who can see my last seen" choice. Clients ask
-      // POST /presence/last-seen, which does (lib/lastSeenPrivacy.ts).
-      io.emit("presence:update", {
-        userId,
-        online: false,
-        ts: lastSeen.getTime(),
-      });
-      try {
-        // lastDisconnectedAt is distinct from lastSeen: lastSeen is also
-        // bumped by a 15-minute heartbeat while a user stays actively
-        // online (AuthProvider.tsx's updateLastSeen), so it can't answer
-        // "how long has this user genuinely been away" — it's only ever
-        // "recent" for an active session. This field only ever changes
-        // here, at a real last-socket-disconnect, making it the clean
-        // away-duration signal the Catch Me Up digest's eligibility check
-        // needs.
-        // updateOne: the result was never read, and findByIdAndUpdate
-        // shipped back (and hydrated) the user's entire document.
-        await User.updateOne(
-          { _id: userId },
-          { $set: { lastSeen, lastDisconnectedAt: lastSeen } },
-        );
-      } catch (err) {
-        console.error("Failed to persist lastSeen on offline:", err);
-      }
-    };
-
-    // `immediate` skips the grace period entirely — used for an explicit
-    // client-signaled logout, where there's no ambiguity to wait out (unlike
-    // a bare socket disconnect, which could just as easily be a refresh or a
-    // brief network drop). Without this, a user logging out and straight
-    // into a different account would still show green ("online") to
-    // everyone else for the full OFFLINE_GRACE_MS.
-    const markOffline = (userId: string, opts: { immediate?: boolean } = {}) => {
-      const entry = onlineUsers.get(userId);
-      if (!entry) return;
-      entry.count = Math.max(0, entry.count - 1);
-      if (entry.count > 0) return;
-
-      if (entry.offlineTimer) clearTimeout(entry.offlineTimer);
-
-      if (opts.immediate) {
-        entry.offlineTimer = null;
-        void finalizeOffline(userId);
-        return;
-      }
-
-      // Last known socket for this user just disconnected. Don't broadcast
-      // offline yet — give them OFFLINE_GRACE_MS to reconnect (refresh,
-      // brief network drop) before treating this as a genuine transition.
-      entry.offlineTimer = setTimeout(() => finalizeOffline(userId), OFFLINE_GRACE_MS);
-    };
-
     // ── Admin dashboard live metrics ─────────────────────────────────────────
     // Pushed on an interval rather than computed per-request — the admin
     // dashboard's REST snapshot (getAdminStats) already covers the slow-
@@ -794,7 +697,9 @@ async function startServer() {
       // Join the user's personal room immediately — identity is JWT-verified
       socket.join(connectedUserId);
       joinedRooms.add(connectedUserId);
-      markOnline(connectedUserId);
+      const setPresence = (status: PresenceStatus | null, immediate = false) =>
+        updatePresence(connectedUserId, socket.id, status, immediate);
+      setPresence("online");
       // The app is connected, so everything sent to this user while they were
       // away has reached the device: senders' ticks go to grey double ticks
       // (throttled per user — see lib/dmDelivery.ts).
@@ -854,36 +759,13 @@ async function startServer() {
         if (typeof ack === "function") ack({ ok: true });
       });
 
-      // ── Self-reported presence status (online/idle/dnd) ─────────────────────
-      //
-      // Client-driven activity/visibility detection (SocketProvider) reports
-      // "online"/"idle"; a manual "Do Not Disturb" toggle (not yet wired to
-      // any UI) can report "dnd" through the same channel. This never
-      // affects the online/offline connection-count bookkeeping above —
-      // only the status shown alongside "online".
-      socket.on(
-        "presence:self-status",
-        (data: { status: PresenceStatus }) => {
-          try {
-            const entry = onlineUsers.get(connectedUserId);
-            if (!entry) return;
-            if (!["online", "idle", "dnd"].includes(data?.status)) return;
-            if (entry.status === data.status) return;
-            // Each change is an io.emit to EVERY connected client — a client
-            // toggling idle/online in a loop was an unthrottled broadcast.
-            if (!checkRate("presence:self-status")) return;
-            entry.status = data.status;
-            io.emit("presence:update", {
-              userId: connectedUserId,
-              online: true,
-              status: entry.status,
-              ts: Date.now(),
-            });
-          } catch {
-            /* non-fatal */
-          }
-        },
-      );
+      let signedOut = false;
+      socket.on("presence:self-status", (data: { status?: unknown }) => {
+        const status = data?.status;
+        if (signedOut || !checkRate("presence:self-status")) return;
+        if (status === "background") setPresence(null);
+        else if (status === "online" || status === "idle" || status === "dnd") setPresence(status);
+      });
 
       // ── Room joins ──────────────────────────────────────────────────────────
 
@@ -1161,22 +1043,8 @@ async function startServer() {
       // knowing its channelId), and (2) `from` is server-stamped rather
       // than trusted from the payload, for the same impersonation reason
       // as webrtc:join above.
-      // Signaling may only target a voice channel this socket joined through
-      // webrtc:join, or a DM/group call room (joined inside the call
-      // services, so never recorded in joinedRooms). Room membership alone
-      // wasn't enough: every client sits in "global", its server rooms and
-      // text-channel/DM rooms, so a client could pump `{...data}` payloads
-      // (up to 1MB each) into a room shared with every connected user.
       const isSignalingRoom = (roomId: unknown): roomId is string =>
-        typeof roomId === "string" &&
-        socket.rooms.has(roomId) &&
-        (voiceRooms.has(roomId) ||
-          (!joinedRooms.has(roomId) &&
-            roomId !== connectedUserId &&
-            roomId !== socket.id &&
-            roomId !== "global" &&
-            roomId !== "admin-live" &&
-            !roomId.includes(":")));
+        canSignalRoom(socket, connectedUserId, joinedRooms, voiceRooms, roomId);
 
       socket.on("webrtc:offer", (data: any) => {
         try {
@@ -1458,19 +1326,23 @@ async function startServer() {
       // ghost participant in the call forever.
       socket.on("group-call:start", (data) => {
         void startOrJoinGroupCall(io, socket, connectedUserId, data).then((groupCallId) => {
-          if (groupCallId) joinedRooms.add(groupCallId);
+          if (isGroupCallMember(socket, groupCallId)) joinedRooms.add(groupCallId);
         });
       });
       socket.on("group-call:leave", (data: { groupCallId?: string }, ack) => {
-        if (data?.groupCallId) joinedRooms.delete(data.groupCallId);
-        void leaveGroupCallService(io, socket, connectedUserId, data, asAck(ack));
+        const id = data?.groupCallId;
+        const wasMember = isGroupCallMember(socket, id);
+        void leaveGroupCallService(io, socket, connectedUserId, data, asAck(ack)).then(() => {
+          // Keep the room classified while the adapter processes the leave.
+          if (id && wasMember && !socket.rooms.has(id)) joinedRooms.delete(id);
+        });
       });
       // A still-in-the-call client's socket reconnected — see
       // groupCallService.ts's rejoinGroupCall. Tracked in joinedRooms just
       // like group-call:start, so the NEXT drop is swept too.
       socket.on("group-call:rejoin", (data: { groupCallId?: string }, ack) => {
         void rejoinGroupCall(io, socket, connectedUserId, data, asAck(ack)).then((groupCallId) => {
-          if (groupCallId) joinedRooms.add(groupCallId);
+          if (isGroupCallMember(socket, groupCallId)) joinedRooms.add(groupCallId);
         });
       });
       // Emitted by a joiner once ITS OWN local media is ready — see
@@ -1503,7 +1375,8 @@ async function startServer() {
       // closes; markOffline is a no-op by then since this already removed
       // the user's entry (or decremented it, for a multi-tab session).
       socket.on("user:logout", () => {
-        if (connectedUserId) markOffline(connectedUserId, { immediate: true });
+        signedOut = true;
+        setPresence(null, true);
       });
 
       // Open Chat (lib/openChat/openChatSocket.ts): open:* and rtc:* events,
@@ -1528,9 +1401,7 @@ async function startServer() {
             // close) that it's leaving, so — same reasoning as the explicit
             // user:logout signal above — skip the grace period instead of
             // treating it as an ambiguous drop.
-            markOffline(connectedUserId, {
-              immediate: reason === "server namespace disconnect",
-            });
+            setPresence(null, reason === "server namespace disconnect");
 
             // Best-effort: resolves any DM call left "ringing"/"accepted" by
             // this disconnect (crash, force-quit, network drop) instead of
