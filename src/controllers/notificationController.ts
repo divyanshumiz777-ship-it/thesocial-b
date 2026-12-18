@@ -4,12 +4,17 @@ import mongoose from "mongoose";
 import Notification from "../models/Notification.ts";
 import User from "../models/User.ts";
 import { Server } from "socket.io";
-import { sendPushToUser } from "../lib/webPush.ts";
+import { sendPushToUser, type PushPayload } from "../lib/webPush.ts";
 import { sendFcmToUser } from "../lib/fcmPush.ts";
 
 interface UserPayload {
   id: string;
   email: string;
+}
+
+export async function sendGenericPush(recipient: string, options: Omit<PushPayload, "title" | "body">) {
+  const payload = { ...options, title: "TheSocial", body: "You have a new notification." };
+  await Promise.allSettled([sendPushToUser(recipient, payload), sendFcmToUser(recipient, payload)]);
 }
 
 export const createNotification = async (data: {
@@ -20,7 +25,7 @@ export const createNotification = async (data: {
   message: string;
   metadata?: any;
   actionUrl?: string;
-}) => {
+}, { push = true } = {}) => {
   try {
     // Part 9: suppress notifications between users with a block relationship
     // (either direction). Central choke point — covers mentions, friend adds,
@@ -70,7 +75,9 @@ export const createNotification = async (data: {
       if (recipientBlockedSender || senderBlockedRecipient || recipientMutedSender) {
         return null;
       }
-      notification = await Notification.create(data);
+      // Keep the sender for block checks, but never populate a locked group's sender.
+      notification = await Notification.create(data.type === "group_message" && data.metadata?.lockedChat
+        ? { ...data, sender: undefined } : data);
     } else {
       [[recipient, sender], notification] = await Promise.all([
         loadUsers(),
@@ -98,10 +105,7 @@ export const createNotification = async (data: {
     // exists regardless of push delivery. Web and native (FCM) are two
     // independent, equally-optional channels — a user may have subscriptions
     // on either, both, or neither.
-    const pushPayload = {
-      // Lock screens can be seen by anyone. Keep detail inside the authenticated app.
-      title: "TheSocial",
-      body: "You have a new notification.",
+    if (push) void sendGenericPush(data.recipient, {
       actionUrl: data.actionUrl,
       notificationId: notification._id.toString(),
       ...(!data.metadata?.lockedChat && ["dm_message", "group_message"].includes(data.type)
@@ -115,13 +119,11 @@ export const createNotification = async (data: {
         : data.type === "group_message" && typeof data.metadata?.groupId === "string"
           ? { deliveryAck: { groupId: data.metadata.groupId } }
           : {}),
-    };
-    void sendPushToUser(data.recipient, pushPayload);
-    void sendFcmToUser(data.recipient, pushPayload);
+    });
 
     return populatedNotification;
   } catch (error) {
-    console.error("Error creating notification:", error);
+    console.error("Error creating notification");
     return null;
   }
 };

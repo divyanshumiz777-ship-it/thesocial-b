@@ -1,3 +1,4 @@
+import { readActivity } from "../lib/chatInbox.ts";
 import { syncReadNotifications } from "./notificationController.ts";
 /**
  * featureController.ts — BACKEND FIX
@@ -256,6 +257,7 @@ export const markMessageAsRead = async (c: Context) => {
       });
       await message.save();
 
+      readActivity(io, userId, [message]);
       // Emit to original message sender so they see the read receipt.
       // (Reaching here means the exact check above found no entry for this
       // user without throwing, so the null-safe hint agreed and the reader
@@ -301,7 +303,7 @@ export const markMessagesAsRead = async (c: Context) => {
     );
     // Only the fields the access check and the receipt need.
     const candidates = await Message.find({ _id: { $in: validIds } })
-      .select("conversationId groupId server sender readBy")
+      .select("conversationId groupId server channel sender readBy")
       .lean();
     // Silently drop any message this caller isn't authorized to touch,
     // rather than failing the whole batch over one bad id — a legitimate
@@ -357,6 +359,7 @@ export const markMessagesAsRead = async (c: Context) => {
         },
         { $push: { readBy: readReceipt } },
       );
+      readActivity(io, userId, toMark);
     }
 
     if (io) {

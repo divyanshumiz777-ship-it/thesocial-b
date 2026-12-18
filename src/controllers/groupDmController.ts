@@ -1,8 +1,8 @@
-import { requestSilentDelivery } from "../lib/fcmPush.ts";
+import { notifyChatMessage } from "../lib/notifyChatMessage.ts";
+import { groupActivity, groupSummaries } from "../lib/chatInbox.ts";
 ﻿import { Context, Hono } from "hono";
 import { markGroupDeliveredToOnline } from "../lib/dmDelivery.ts";
-import { loadChatLock, listScope, LOCKED_CHAT_NOTIFICATION } from "../lib/chatLock.ts";
-import { getPublicWebUrl } from "../lib/corsOrigins.ts";
+import { loadChatLock, listScope } from "../lib/chatLock.ts";
 import { clampInt } from "../lib/safeRegex.ts";
 import { getIoInstance } from "../config/socket.ts";
 import Group from "../models/Group.ts";
@@ -907,7 +907,21 @@ export const getUserGroups = async (c: Context) => {
     }
     const groups = allGroups.filter((g) => lock.groups.has(g._id.toString()) === (scope === "locked"));
 
-    return c.json({ success: true, groups });
+    const summaries = await groupSummaries(groups.map(g => new mongoose.Types.ObjectId(String(g._id))), userObjectId);
+    c.header("Cache-Control", "private, no-store");
+    const inbox = groups.map(group => {
+      const summary = summaries.get(String(group._id));
+      const last = summary?.lastMessage;
+      const sender = last && group.participants.find((u: any) => String(u?._id) === String(last.sender)) as any;
+      return {
+        ...group.toObject(), unreadCount: summary?.unreadCount ?? 0,
+        lastMessage: last ? { ...last, sender: { _id: last.sender, name: sender?.name || "Former member" } } : null,
+      };
+    });
+    const activityTime = (g: (typeof inbox)[number]) =>
+      new Date(g.lastMessage?.createdAt ?? g.createdAt ?? 0).getTime();
+    inbox.sort((a, b) => activityTime(b) - activityTime(a));
+    return c.json({ success: true, groups: inbox });
   } catch (error) {
     console.error("Error fetching user groups:", error);
     return c.json({ error: "Failed to fetch groups" }, 500);
@@ -1208,69 +1222,8 @@ export const sendMessage = async (c: Context) => {
       memberIds: group.participants.map((p: any) => p.toString()),
     });
 
-    // Same gap as 1:1 DMs (see dmController.ts's createDm) — group messages
-    // only ever reached an open, connected socket; a backgrounded/closed app
-    // got nothing. No per-group mute setting exists (only mutedServers/
-    // mutedConversations), so this only respects the recipient's global
-    // notifications.level opt-out.
-    //
-    // Fire-and-forget, and fanned out with Promise.all rather than a
-    // sequential loop — this was the single largest source of send latency in
-    // the whole app. createNotification does ~3 sequential DB round trips of
-    // its own (block-check, Notification.create, populated findById), and this
-    // previously ran that entire chain SEQUENTIALLY, once per group member,
-    // with the response blocked behind all of it: an N-member group paid
-    // 3 x N sequential round trips before the sender's own send request could
-    // return. Nothing in the 201 response body depends on any of it. Matches
-    // the `void createNotification(...)` treatment createDm already gives the
-    // identical 1:1 case; createNotification catches all its own errors and
-    // resolves to null on failure, so this can't produce an unhandled
-    // rejection (the outer try/catch stays for the User.find above it).
-    void (async () => {
-      try {
-        const senderName = (message.sender as any)?.name || "Someone";
-        const snippet = content
-          ? String(content).slice(0, 140)
-          : attachmentsV2.length > 0
-            ? "📎 Sent an attachment"
-            : "";
-        const recipientIds = group.participants
-          .map((p: any) => p.toString())
-          .filter((id: string) => id !== userId);
-        const recipients = await User.find({
-          _id: { $in: recipientIds },
-        }).select("settings.notifications.level chatLock.groups");
-        await Promise.all(
-          recipients.map(async (recipient) => {
-            const level =
-              (recipient as any).settings?.notifications?.level || "all";
-            if (level === "none") {
-              await requestSilentDelivery(recipient._id.toString(), { groupId });
-              return;
-            }
-            // A group this member locked: no group name, sender or preview.
-            const locked = ((recipient as any).chatLock?.groups ?? []).some(
-              (g: any) => g?.toString() === groupId
-            );
-            const notification = await createNotification({
-              recipient: recipient._id.toString(),
-              sender: userId,
-              type: "group_message",
-              title: locked ? LOCKED_CHAT_NOTIFICATION.title : `${senderName} in ${group.name}`,
-              message: locked ? LOCKED_CHAT_NOTIFICATION.message : snippet,
-              metadata: locked ? { lockedChat: true, groupId } : { groupId, messageId: message._id.toString() },
-              actionUrl: locked
-                ? `${getPublicWebUrl()}/community/me`
-                : `${getPublicWebUrl()}/community/me?group=${groupId}`,
-            });
-            if (notification)
-              sendNotificationViaSocket(io, recipient._id.toString(), notification);
-          })
-        );
-      } catch (err) {
-        console.error("Failed to create group message notifications:", err);
-      }
-    })();
+    groupActivity(io, groupId, group.participants);
+    void notifyChatMessage(String(message._id)).catch(() => console.error("Group notification failed"));
 
     // Deliberately NOT calling CacheInvalidator.invalidateGroup here. Verified
     // dead work: app.ts's cache skip-list permanently excludes every
@@ -1357,6 +1310,7 @@ const editGroupMessage = async (c: Context) => {
     const updated = withPopulatedReaders(message.toObject());
     const io = getIoInstance();
     io.to(groupId).emit("messageUpdated", updated);
+    groupActivity(io, groupId, group.participants);
 
     await CacheInvalidator.invalidateGroup(groupId);
     return c.json({ success: true, message: updated }, 200);
@@ -1429,6 +1383,7 @@ const deleteGroupMessage = async (c: Context) => {
       await message.save();
 
       const io = getIoInstance();
+      groupActivity(io, groupId, [userId]);
       io.to(userId).emit("messageDeletedForMe", { messageId, type: "for-me" });
 
       return c.json({ success: true, messageId }, 200);
@@ -1464,6 +1419,7 @@ const deleteGroupMessage = async (c: Context) => {
 
     const io = getIoInstance();
     io.to(groupId).emit("messageDeleted", messageId);
+    groupActivity(io, groupId, group.participants);
 
     await CacheInvalidator.invalidateGroup(groupId);
     return c.json({ success: true, messageId }, 200);

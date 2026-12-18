@@ -117,6 +117,7 @@ export const CACHE_SKIP_URL_SUBSTRINGS: readonly string[] = [
   // show role/ban changes at once. Never cached, so invalidateServer needs no
   // extra keyspace SCAN for it.
   "/members",
+  "/unread-counts", // Per-viewer receipts change independently of server metadata.
 ];
 
 export function isCacheSkippedPath(pathname: string): boolean {

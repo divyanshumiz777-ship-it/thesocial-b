@@ -1,4 +1,5 @@
-import { getPublicWebUrl } from "../lib/corsOrigins.ts";
+import { notifyChatMessage } from "../lib/notifyChatMessage.ts";
+import { channelActivity } from "../lib/chatInbox.ts";
 import { Context } from "hono";
 import { Server } from "socket.io";
 import Message from "../models/Message.ts";
@@ -12,10 +13,6 @@ import { hiddenUserIdsFor } from "../lib/serverMembers.ts";
 import { uploadOnCloudinary } from "../lib/cloudinary.ts";
 import { Buffer } from "node:buffer";
 import User from "../models/User.ts";
-import {
-  createNotification,
-  sendNotificationViaSocket,
-} from "./notificationController.ts";
 import {
   markdownToHtml,
   markdownToPlainText,
@@ -394,48 +391,8 @@ export const createMessage = async (c: Context) => {
       messageId: newMessage._id.toString(),
     }, io);
 
-    // Keep preference reads and notification writes off the send path.
-    if (mentions.length > 0) {
-      void (async () => {
-        try {
-          const channelName = channelForAuth.name || "channel";
-          const senderName =
-            (populatedMessage as any)?.sender?.name || "Someone";
-          const snippet = String(content || "").slice(0, 140);
-
-          const recipients = await channelMentionRecipients(mentions, String(serverId));
-          await Promise.all(
-            recipients.map(async (recipientId) => {
-              const actionUrl = `${
-                getPublicWebUrl()
-              }/community/${serverId}/${channelId}?messageId=${String(
-                (populatedMessage as any)?._id
-              )}`;
-
-              const notif = await createNotification({
-                recipient: String(recipientId),
-                sender: String(senderId),
-                type: "message_mention",
-                title: `Mentioned in #${channelName}`,
-                message: `${senderName}: ${snippet}`,
-                metadata: {
-                  serverId,
-                  channelId,
-                  messageId: String((populatedMessage as any)?._id),
-                },
-                actionUrl,
-              });
-
-              if (notif) {
-                sendNotificationViaSocket(io, String(recipientId), notif);
-              }
-            })
-          );
-        } catch {
-          console.error("Failed to create mention notifications");
-        }
-      })();
-    }
+    channelActivity(io, serverId, channelId);
+    void notifyChatMessage(String(newMessage._id)).catch(() => console.error("Channel notification failed"));
 
     // Both of these are bookkeeping the sender's own response never reads, and
     // the message itself already went out over the socket above — so neither
@@ -554,7 +511,21 @@ export const getMessagesByChannelId = async (c: Context) => {
     // history actually running out, which would otherwise make pagination
     // stop early for anyone who happens to have blocked/been blocked by a
     // chatty member of the channel.
-    return c.json({ messages: visible || [], hasMore: messages.length === limit }, 200);
+    // Opening pages can be shared by concurrent viewers. Populate receipt
+    // profiles only on copies of this viewer's own messages.
+    const own: any[] = [];
+    const pageRows = visible.map((row: any) => {
+      if (!row.readBy?.length) return row;
+      if (String(row.sender?._id) !== String(viewer.id)) return { ...row, readBy: [] };
+      const copy = { ...row, readBy: row.readBy.map((r: any) => ({ ...r })) };
+      own.push(copy);
+      return copy;
+    });
+    if (own.length) {
+      await Message.populate(own, { path: "readBy.user", select: "name profilePic", options: { lean: true } });
+      for (const row of own) row.readBy = row.readBy.filter((r: any) => r.user?._id);
+    }
+    return c.json({ messages: pageRows, hasMore: messages.length === limit }, 200);
   } catch (error) {
     console.error("Error fetching messages:", error);
     return c.json({ error: "Failed to fetch messages" }, 500);
@@ -650,6 +621,7 @@ export const deleteMessage = async (c: Context) => {
       });
     }
 
+    channelActivity(io, message.server, channelIdString, deleteType === "for-everyone" ? undefined : userId);
     await invalidateAfterMessage(channelIdString, message.server?.toString());
     return c.json({ message: "Message deleted successfully" }, 200);
   } catch (error) {

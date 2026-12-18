@@ -1,3 +1,5 @@
+import { notifyChatMessage } from "../lib/notifyChatMessage.ts";
+import { channelActivity, groupActivity } from "../lib/chatInbox.ts";
 import { Context } from "hono";
 import type { Server } from "socket.io";
 import mongoose from "mongoose";
@@ -226,6 +228,8 @@ export const forwardMessage = async (c: Context) => {
               content: source.content,
               messageId: newMessage._id.toString(),
             }, io);
+            channelActivity(io, target.serverId, target.channelId);
+            void notifyChatMessage(String(newMessage._id)).catch(() => console.error("Channel notification failed"));
             await invalidateAfterMessage(target.channelId, target.serverId);
 
             return { target, ok: true, message: populated };
@@ -328,6 +332,8 @@ export const forwardMessage = async (c: Context) => {
               message: newMessage.toObject(),
             });
           }
+          groupActivity(io, String(group._id), group.participants);
+          void notifyChatMessage(String(newMessage._id)).catch(() => console.error("Group notification failed"));
           await CacheInvalidator.invalidateGroup(group._id.toString());
 
           return { target, ok: true, message: newMessage.toObject() };

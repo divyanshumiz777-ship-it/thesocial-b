@@ -7,6 +7,7 @@ import { Hono } from "hono";
 import Channel from "../src/models/Channel.ts";
 import Message from "../src/models/Message.ts";
 import { getMessagesByChannelId } from "../src/controllers/messageController.ts";
+import { markMessagesAsRead } from "../src/controllers/featureController.ts";
 import { authMiddleware } from "../src/middleware/authMiddleware.ts";
 import { sign } from "hono/jwt";
 import mongoose from "mongoose";
@@ -19,6 +20,9 @@ import ServerMember from "../src/models/ServerMember.ts";
 import AuditLog from "../src/models/AuditLog.ts";
 import { MEMBER_PREVIEW_LIMIT } from "../src/lib/serverMembers.ts";
 import { isCacheSkippedUrl } from "../src/lib/cachePolicy.ts";
+import Group from "../src/models/Group.ts";
+import { getUserGroups } from "../src/controllers/groupDmController.ts";
+import { CHAT_ACTIVITY } from "../src/packages/shared/socketEvents.ts";
 import { connectLiveTestDb, type LiveTestDb } from "./helpers/liveTestDb.ts";
 
 /**
@@ -30,6 +34,7 @@ import { connectLiveTestDb, type LiveTestDb } from "./helpers/liveTestDb.ts";
 
 const app = new Hono().route("/api/v1/server", serverRouter).route("/api/v1/user", userRouter);
 app.get("/history/:channelId", authMiddleware, getMessagesByChannelId);
+app.get("/groups", getUserGroups);
 const run = randomUUID().slice(0, 6);
 const BIG = 150;
 let db: LiveTestDb;
@@ -101,6 +106,74 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await db?.drop();
+});
+
+live("group previews and unseen totals are scoped to each participant and follow read receipts", async () => {
+  const group = await Group.create({
+    name: "Inbox", owner: users[0].id, participants: users.slice(0, 3).map(u => u.id), isGroupDM: true,
+  });
+  const incoming = { groupId: group._id, sender: users[0].id };
+  const msg = await Message.create({ ...incoming, content: "hello" });
+  await Message.create({ ...incoming, readBy: [{ user: users[1].id, readAt: new Date() }], content: "seen" });
+  await Message.create({ ...incoming, sender: users[1].id, attachments: ["image"] });
+  await Message.create({ ...incoming, content: "hidden", deletedFor: [users[1].id] });
+  await Message.create({ ...incoming, content: "deleted", deletedForEveryone: true });
+  const row = async (person: Person) => (await get("/groups", person)).body.groups.find((g: any) => g._id === group.id);
+  expect(await row(outsider)).toBeUndefined();
+  expect(await row(users[1])).toMatchObject({ unreadCount: 1, lastMessage: { hasAttachments: true, sender: { _id: users[1].id, name: "Member 001" } } });
+  expect(await row(users[2])).toMatchObject({ unreadCount: 4, lastMessage: { content: "hidden" } });
+  const emit = vi.fn();
+  const router = new Hono();
+  router.post("/read", authMiddleware, async (c, next) => {
+    c.set("io", { to: (room: string) => ({ emit: (event: string, data: unknown) => emit(room, event, data) }) });
+    await next();
+  }, markMessagesAsRead);
+  const response = await router.request("/read", {
+    method: "POST", headers: { Authorization: "Bearer " + users[1].token, "Content-Type": "application/json" },
+    body: JSON.stringify({ messageIds: [msg.id, msg.id] }),
+  });
+  expect(response.status).toBe(200);
+  expect(emit).toHaveBeenCalledWith(users[1].id, CHAT_ACTIVITY, { groupId: group.id });
+  expect((await row(users[1])).unreadCount).toBe(0);
+  expect((await row(users[2])).unreadCount).toBe(4);
+});
+
+live("channel reads reach the sender once and survive reopening without exposing readers to others", async () => {
+  const channel = await Channel.create({
+    name: "receipts", type: "Text", category: new mongoose.Types.ObjectId(), server: privateServerId,
+  });
+  const msg = await Message.create({ channel: channel.id, server: privateServerId, sender: users[0].id, content: "test" });
+  const counts = "/api/v1/server/" + privateServerId + "/unread-counts";
+  expect(isCacheSkippedUrl(counts)).toBe(true);
+  expect((await get(counts, outsider)).status).toBe(403);
+  expect((await get(counts, users[0])).body.counts[channel.id]).toBe(0);
+  expect((await get(counts, users[1])).body.counts[channel.id]).toBe(1);
+  const emit = vi.fn();
+  const io = { to: (room: string) => ({ emit: (event: string, payload: unknown) => emit(room, event, payload) }) };
+  const router = new Hono();
+  router.post("/read", authMiddleware, async (c, next) => { c.set("io", io); await next(); }, markMessagesAsRead);
+  const mark = (who: Person) => router.request("/read", {
+    method: "POST", headers: { Authorization: "Bearer " + who.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ messageIds: [msg.id] }),
+  });
+  await mark(outsider);
+  expect(emit).not.toHaveBeenCalled();
+  expect((await mark(users[1])).status).toBe(200);
+  await mark(users[1]);
+  expect((await get(counts, users[1])).body.counts[channel.id]).toBe(0);
+  expect((await get(counts, users[2])).body.counts[channel.id]).toBe(1);
+  expect(emit).toHaveBeenCalledWith(users[1].id, CHAT_ACTIVITY, { serverId: privateServerId, channelId: channel.id });
+  const reads = emit.mock.calls.filter(([, event]) => event === "message:read");
+  expect(reads).toHaveLength(1);
+  expect(reads[0][0]).toBe(users[0].id);
+  expect(reads[0][2].readBy.user._id).toBe(users[1].id);
+  const url = "/history/" + channel.id;
+  const [sender, other] = await Promise.all([get(url, users[0]), get(url, users[2])]);
+  const receipt = sender.body.messages[0].readBy[0];
+  expect(receipt.user._id).toBe(users[1].id);
+  expect(receipt.user.name).toBeTruthy();
+  expect(receipt.user.email).toBeUndefined();
+  expect(other.body.messages[0].readBy).toEqual([]);
 });
 
 live("history enforces private membership, deletion and sender projection on real MongoDB", async () => {

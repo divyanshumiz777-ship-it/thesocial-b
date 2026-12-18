@@ -1,3 +1,4 @@
+import { channelCounts } from "../lib/chatInbox.ts";
 import { getPublicWebUrl } from "../lib/corsOrigins.ts";
 import { containsText, clampInt } from "../lib/safeRegex.ts";
 import { Context } from "hono";
@@ -1133,51 +1134,16 @@ export const getUnreadCounts = async (c: Context) => {
     return c.json({ error: "Invalid ID format" }, 400);
   }
   try {
-    // Polled every 30s by every open community view, so the two reads are
-    // issued together instead of the read-status query waiting on the
-    // channel ids. ChannelReadStatus has no server field, so it's keyed on
-    // the user alone (the {user, channel} index prefix) and narrowed to this
-    // server's channels below. lean() is safe for lastReadAt: a status
-    // without one contributes no filter either way, i.e. a count of 0 — the
-    // same result the hydrated Date.now default produced.
-    const [channels, allReadStatuses] = await Promise.all([
-      Channel.find({ server: serverId }).select("_id").lean(),
-      ChannelReadStatus.find({ user: user.id })
-        .select("channel lastReadAt")
-        .lean(),
+    const [member, server, channels] = await Promise.all([
+      ServerMember.findOne({ server: serverId, user: user.id }).select("banned").lean(),
+      DiscordServer.findById(serverId).select("owner").lean(),
+      Channel.find({ server: serverId, type: "Text" }).select("_id").lean(),
     ]);
-    const channelIds = channels.map((c: any) => c._id);
-    if (channelIds.length === 0) return c.json({ counts: {} }, 200);
-
-    const serverChannelIds = new Set(channelIds.map(String));
-    const statusByChannel = new Map<string, { lastReadAt?: Date }>();
-    for (const rs of allReadStatuses) {
-      if (!serverChannelIds.has(String(rs.channel))) continue;
-      statusByChannel.set(String(rs.channel), { lastReadAt: rs.lastReadAt });
+    if (!server || member?.banned?.isBanned || (!member && String(server.owner) !== String(user.id))) {
+      return c.json({ error: "Server membership required" }, 403);
     }
-
-    const counts: Record<string, number> = {};
-    for (const chId of channelIds) {
-      counts[String(chId)] = 0;
-    }
-
-    const perChannelFilters = channelIds
-      .map((id: any) => {
-        const lastReadAt = statusByChannel.get(String(id))?.lastReadAt;
-        return lastReadAt ? { channel: id, createdAt: { $gt: lastReadAt } } : null;
-      })
-      .filter((f): f is NonNullable<typeof f> => f !== null);
-
-    if (perChannelFilters.length > 0) {
-      const rows = await Message.aggregate([
-        { $match: { $or: perChannelFilters } },
-        { $group: { _id: "$channel", count: { $sum: 1 } } },
-      ]);
-      for (const row of rows) {
-        counts[String(row._id)] = row.count;
-      }
-    }
-
+    c.header("Cache-Control", "private, no-store");
+    const counts = await channelCounts(serverId, channels.map(ch => ch._id), new mongoose.Types.ObjectId(user.id));
     return c.json({ counts }, 200);
   } catch (error) {
     console.error("Error computing unread counts:", error);
