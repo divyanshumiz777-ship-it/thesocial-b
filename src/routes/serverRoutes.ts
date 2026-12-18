@@ -20,6 +20,7 @@ import {
   getInvitePreview,
   searchServers,
   getServerById,
+  getServerMembers,
   joinPublicServer,
   requestJoinServer,
   getJoinRequests,
@@ -46,6 +47,7 @@ serverRouter.put("/kick-user/:serverId/:userId", authMiddleware, kickUser);
 serverRouter.post("/create-server", authMiddleware, createServer);
 serverRouter.get("/all-servers", authMiddleware, getAllServers);
 serverRouter.get("/get-server/:id", authMiddleware, getServerById);
+serverRouter.get("/:serverId/members", authMiddleware, getServerMembers);
 
 serverRouter.delete("/delete-server/:serverId", authMiddleware, deleteServer);
 serverRouter.put("/edit-server/:serverId", authMiddleware, editServer);

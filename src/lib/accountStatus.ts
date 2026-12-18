@@ -60,19 +60,35 @@ export function markAccountStatus(userId: string, status: AccountStatus): void {
   }
 }
 
+const pendingStatus = new Map<string, Promise<boolean>>();
 export async function isSessionAccountActive(userId: string): Promise<boolean> {
   const hit = statusCache.get(userId);
   if (hit && Date.now() - hit.at < STATUS_TTL_MS) return hit.status === "active";
   if (!mongoose.Types.ObjectId.isValid(userId)) return false;
+  // A dashboard opens many endpoints together on a cold session.
+  let pending = pendingStatus.get(userId);
+  if (!pending) {
+    pending = readSessionStatus(userId).finally(() => pendingStatus.delete(userId));
+    pendingStatus.set(userId, pending);
+  }
+  return pending;
+}
+
+async function readSessionStatus(userId: string): Promise<boolean> {
+  const prior = statusCache.get(userId);
   try {
     const doc = await User.findById(userId)
       .select("accountStatus")
       .lean<{ accountStatus?: AccountStatus } | null>();
     // No document at all = the account no longer exists.
+    const newer = statusCache.get(userId);
+    if (newer && newer !== prior) return newer.status === "active";
     const status: AccountStatus = doc ? doc.accountStatus ?? "active" : "deleted";
     markAccountStatus(userId, status);
     return status === "active";
   } catch (err) {
+    const newer = statusCache.get(userId);
+    if (newer && newer !== prior) return newer.status === "active";
     // Fail open: a database hiccup must not sign every user out.
     console.error("[accountStatus] status lookup failed:", err);
     return true;

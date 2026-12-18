@@ -6,8 +6,7 @@ import UserReport from "./models/UserReport.ts";
 import { deliverPendingOnConnect } from "./lib/dmDelivery.ts";
 import { isSessionAccountActive } from "./lib/accountStatus.ts";
 import mongoose from "mongoose";
-import { serve } from "@hono/node-server";
-import type { ServerType } from "@hono/node-server";
+import { createAdaptorServer } from "@hono/node-server";
 import { Server as SocketIOServer } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
 import Redis from "ioredis";
@@ -140,10 +139,15 @@ async function startServer() {
 
     const PORT = Number(process.env.PORT) || 8000;
 
-    const httpServerInstance = serve({
-      fetch: app.fetch,
+    const httpServerInstance = createAdaptorServer({ fetch: app.fetch });
+    // Leave headroom for chat clients that send at 30-second intervals.
+    // Closing an idle connection just as a POST arrives can reset the send.
+    if ("keepAliveTimeout" in httpServerInstance) httpServerInstance.keepAliveTimeout = 60_000;
+    httpServerInstance.listen({
+      ...(process.env.LOADTEST_DISABLE_RATE_LIMIT === "1" ? { host: "127.0.0.1" } : {}),
       port: PORT,
-    }) as ServerType;
+      backlog: 4096,
+    });
 
     // Shared with the REST layer's CORS config (app.ts) — see
     // lib/corsOrigins.ts. Previously this layer had its own copy that (a)
@@ -226,8 +230,8 @@ async function startServer() {
     // simply not sending one.
 
     io.use((socket, next) => {
-      const token = socket.handshake.auth?.token as string | undefined;
-      if (!token) {
+      const token = socket.handshake.auth?.token;
+      if (typeof token !== "string" || !token) {
         console.warn(`Socket ${socket.id} rejected: no auth token in handshake.`);
         return next(new Error("Unauthorized"));
       }
@@ -261,7 +265,8 @@ async function startServer() {
 
     // ── Shared state ─────────────────────────────────────────────────────────
 
-    const { onlineUsers, updatePresence } = createPresence(
+    const debugSockets = process.env.DEBUG_SOCKETS === "true";
+    const { onlineUsers, updatePresence, snapshot } = createPresence(
       (payload) => io.emit("presence:update", payload),
       async (userId, lastSeen) => {
         await User.updateOne(
@@ -684,15 +689,12 @@ async function startServer() {
       /** voice:audio-chunk throttle (per socket). */
       let lastAudioChunkAt = 0;
 
-      console.log(
-        `Socket ${socket.id} connected (user ${connectedUserId}, ` +
-          `transport=${socket.conn.transport.name})`,
-      );
-      // Diagnostic only — confirms whether a connection ever leaves
-      // long-polling for a real WebSocket, without changing behavior.
-      socket.conn.on("upgrade", (transport) => {
-        console.log(`Socket ${socket.id} transport upgraded to ${transport.name}`);
-      });
+      if (debugSockets) {
+        console.log(`Socket ${socket.id} connected via ${socket.conn.transport.name}`);
+        socket.conn.once("upgrade", (transport) => {
+          console.log(`Socket ${socket.id} transport upgraded to ${transport.name}`);
+        });
+      }
 
       // Join the user's personal room immediately — identity is JWT-verified
       socket.join(connectedUserId);
@@ -725,17 +727,7 @@ async function startServer() {
 
       // Send current online snapshot to the newly connected client
       try {
-        const onlineUserIds: string[] = [];
-        const statuses: Record<string, PresenceStatus> = Object.create(null);
-        onlineUsers.forEach(({ status }, uid) => {
-          onlineUserIds.push(uid);
-          statuses[uid] = status;
-        });
-        socket.emit("presence:snapshot", {
-          onlineUserIds,
-          statuses,
-          ts: Date.now(),
-        });
+        socket.emit("presence:snapshot", snapshot());
       } catch {
         /* non-fatal */
       }
@@ -1388,9 +1380,7 @@ async function startServer() {
 
       socket.on("disconnect", (reason) => {
         try {
-          console.log(
-            `Socket ${socket.id} (user ${connectedUserId}) disconnected: ${reason}`,
-          );
+          if (debugSockets) console.log(`Socket ${socket.id} disconnected: ${reason}`);
           if (connectedUserId) {
             // "server namespace disconnect" is what Socket.IO reports when
             // OUR OWN server code called socket.disconnect() — specifically

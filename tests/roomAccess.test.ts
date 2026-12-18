@@ -1,17 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const m = vi.hoisted(() => ({
-  channelFindById: vi.fn(),
-  serverFindById: vi.fn(),
+  channelAggregate: vi.fn(),
   memberExists: vi.fn(),
   conversationExists: vi.fn(),
   groupExists: vi.fn(),
 }));
 
-const lean = (value: unknown) => ({ select: () => ({ lean: () => Promise.resolve(value) }) });
 
-vi.mock("../src/models/Channel.ts", () => ({ default: { findById: (...a: unknown[]) => m.channelFindById(...a) } }));
-vi.mock("../src/models/DiscordServer.ts", () => ({ default: { findById: (...a: unknown[]) => m.serverFindById(...a) } }));
+vi.mock("../src/models/Channel.ts", () => ({ default: { aggregate: (...a: unknown[]) => m.channelAggregate(...a) } }));
+vi.mock("../src/models/DiscordServer.ts", () => ({ default: { collection: { name: "discordservers" } } }));
 vi.mock("../src/models/ServerMember.ts", () => ({ default: { exists: (...a: unknown[]) => m.memberExists(...a) } }));
 vi.mock("../src/models/Conversation.ts", () => ({ default: { exists: (...a: unknown[]) => m.conversationExists(...a) } }));
 vi.mock("../src/models/Group.ts", () => ({ default: { exists: (...a: unknown[]) => m.groupExists(...a) } }));
@@ -25,7 +23,6 @@ const SERVER = "507f1f77bcf86cd799439033";
 
 beforeEach(() => {
   Object.values(m).forEach((f) => f.mockReset());
-  m.channelFindById.mockReturnValue(lean({ server: SERVER }));
   m.memberExists.mockResolvedValue(null);
   m.conversationExists.mockResolvedValue(null);
   m.groupExists.mockResolvedValue(null);
@@ -33,39 +30,51 @@ beforeEach(() => {
 
 describe("canReadChannel", () => {
   it("allows anyone signed in to read a public server's channel", async () => {
-    m.serverFindById.mockReturnValue(lean({ owner: OTHER, visibility: "public" }));
+    m.channelAggregate.mockResolvedValue([{ _id: SERVER, owner: OTHER, visibility: "public" }]);
     expect(await canReadChannel(CHANNEL, USER)).toBe(true);
   });
 
   it("denies a private server's channel to a non-member", async () => {
-    m.serverFindById.mockReturnValue(lean({ owner: OTHER, visibility: "private" }));
+    m.channelAggregate.mockResolvedValue([{ _id: SERVER, owner: OTHER, visibility: "private" }]);
     expect(await canReadChannel(CHANNEL, USER)).toBe(false);
   });
 
+  it("shares simultaneous history and pins checks only for the same viewer", async () => {
+    m.channelAggregate.mockResolvedValue([{ _id: SERVER, owner: OTHER, visibility: "private" }]);
+    m.memberExists.mockResolvedValue(null);
+    expect(await Promise.all([
+      canReadChannel(CHANNEL, OTHER), canReadChannel(CHANNEL, OTHER), canReadChannel(CHANNEL, USER),
+    ])).toEqual([true, true, false]);
+    expect(m.channelAggregate).toHaveBeenCalledTimes(2);
+    m.memberExists.mockResolvedValue({ _id: "x" });
+    expect(await canReadChannel(CHANNEL, USER)).toBe(true);
+    expect(m.channelAggregate).toHaveBeenCalledTimes(3);
+  });
+
   it("allows members and the owner of a private server", async () => {
-    m.serverFindById.mockReturnValue(lean({ owner: OTHER, visibility: "invite-only" }));
+    m.channelAggregate.mockResolvedValue([{ _id: SERVER, owner: OTHER, visibility: "invite-only" }]);
     m.memberExists.mockResolvedValue({ _id: "x" });
     expect(await canReadChannel(CHANNEL, USER)).toBe(true);
 
     m.memberExists.mockResolvedValue(null);
-    m.serverFindById.mockReturnValue(lean({ owner: USER, visibility: "private" }));
+    m.channelAggregate.mockResolvedValue([{ _id: SERVER, owner: USER, visibility: "private" }]);
     expect(await canReadChannel(CHANNEL, USER)).toBe(true);
   });
 
   it("denies unknown channels, bad ids and lookup failures", async () => {
-    m.channelFindById.mockReturnValue(lean(null));
+    m.channelAggregate.mockResolvedValue([]);
     expect(await canReadChannel(CHANNEL, USER)).toBe(false);
     expect(await canReadChannel("not-an-id", USER)).toBe(false);
     expect(await canReadChannel(undefined, USER)).toBe(false);
 
-    m.channelFindById.mockImplementation(() => {
+    m.channelAggregate.mockImplementation(() => {
       throw new Error("db down");
     });
     expect(await canReadChannel(CHANNEL, USER)).toBe(false);
   });
 
   it("fails closed when the membership lookup errors on a private server", async () => {
-    m.serverFindById.mockReturnValue(lean({ owner: OTHER, visibility: "private" }));
+    m.channelAggregate.mockResolvedValue([{ _id: SERVER, owner: OTHER, visibility: "private" }]);
     m.memberExists.mockRejectedValue(new Error("db down"));
     expect(await canReadChannel(CHANNEL, USER)).toBe(false);
   });

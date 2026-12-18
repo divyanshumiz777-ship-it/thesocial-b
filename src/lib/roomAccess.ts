@@ -23,12 +23,39 @@ import Group from "../models/Group.ts";
 const isId = (id: unknown): id is string =>
   typeof id === "string" && mongoose.Types.ObjectId.isValid(id);
 
+// Opening a channel requests history and pins together. Only share pending
+// checks for the exact same viewer and channel, never cache a decision.
+const channelChecks = new Map<string, Promise<boolean>>();
 export async function canReadChannel(channelId: unknown, userId: string): Promise<boolean> {
   if (!isId(channelId) || !userId) return false;
+  const key = channelId + ":" + userId;
+  let pending = channelChecks.get(key);
+  if (!pending) {
+    pending = readChannelAccess(channelId, userId).finally(() => channelChecks.delete(key));
+    channelChecks.set(key, pending);
+  }
+  return pending;
+}
+
+async function readChannelAccess(channelId: string, userId: string): Promise<boolean> {
   try {
-    const channel = await Channel.findById(channelId).select("server").lean();
-    if (!channel?.server) return false;
-    return await canReadServer(String(channel.server), userId);
+    // Resolve the parent and its access policy in one round trip, without
+    // transferring the embedded roster or querying membership for public rooms.
+    const [server] = await Channel.aggregate<{ _id: mongoose.Types.ObjectId; owner?: mongoose.Types.ObjectId; visibility?: string }>([
+      { $match: { _id: new mongoose.Types.ObjectId(channelId) } },
+      { $project: { server: 1 } },
+      { $lookup: {
+        from: DiscordServer.collection.name, localField: "server", foreignField: "_id",
+        pipeline: [{ $project: { owner: 1, visibility: 1 } }], as: "parent",
+      } },
+      { $unwind: "$parent" },
+      { $replaceWith: "$parent" },
+    ]);
+    if (!server) return false;
+    if (server.visibility === "public" || server.owner?.toString() === userId) return true;
+    return !!(await ServerMember.exists({
+      server: server._id, user: userId, "banned.isBanned": { $ne: true },
+    }));
   } catch {
     return false;
   }

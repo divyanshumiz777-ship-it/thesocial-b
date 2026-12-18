@@ -224,6 +224,7 @@ import { invalidateAfterUserUpdate, invalidateAfterServerUpdate } from "../lib/c
 import AuditLog from "../models/AuditLog.ts";
 import { broadcastProfileChange } from "../lib/profileBroadcast.ts";
 import ServerMember from "../models/ServerMember.ts";
+import { memberCounts } from "../lib/memberCounts.ts";
 import Follow from "../models/Follow.ts";
 import { Reel } from "../models/Reel.ts";
 import { canViewRelationships } from "./followController.ts";
@@ -476,7 +477,7 @@ export const listFriends = async (c: Context) => {
     const me = await User.findById(id).select("friends").populate({
       path: "friends",
       select: "name profilePic",
-    });
+    }).lean();
     const friends = Array.isArray(me?.friends) ? (me.friends as any) : [];
     return c.json({ friends }, 200);
   } catch (error) {
@@ -817,37 +818,53 @@ export const userServers = async (c: Context) => {
   const skip = (page - 1) * limit;
 
   try {
-    const query = {
-      $or: [{ owner: id }, { members: { $elemMatch: { user: id } } }],
-    };
+    // Use the same membership collection as channel access. Matching an
+    // embedded roster with $elemMatch walks a large array for every viewer.
+    const joined = await ServerMember.distinct("server", { user: id });
+    const query = { $or: [{ owner: id }, { _id: { $in: joined } }] };
 
-    // Independent reads — the count used to run to completion before the
-    // page query started.
-    const [totalServers, servers] = await Promise.all([
-      DiscordServer.countDocuments(query),
+    // A short first page gives the exact total without a second roster
+    // query. Keep later pages parallel, including out-of-range requests.
+    const [servers, pageTotal] = await Promise.all([
       DiscordServer.find(query)
+        .select("-members -joinRequests")
         .populate("owner", "name profilePic")
-        .populate({
-          path: "members.user",
-          select: "name profilePic",
-        })
         .sort({ updatedAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
+      page === 1 ? null : DiscordServer.countDocuments(query),
     ]);
 
-    if (servers.length === 0 && totalServers === 0) {
+    if (!servers.length) {
+      const totalServers = pageTotal ?? 0;
       return c.json({
         servers: [],
-        totalPages: 0,
+        totalPages: Math.ceil(totalServers / limit),
         currentPage: page,
-        totalServers: 0,
+        totalServers,
       });
     }
 
+    const serverIds = servers.map((sv) => sv._id);
+    const [totalServers, counts, mine] = await Promise.all([
+      pageTotal ?? (servers.length < limit ? servers.length : DiscordServer.countDocuments(query)),
+      memberCounts(serverIds),
+      ServerMember.find({ server: { $in: serverIds }, user: id })
+        .populate("user", "name profilePic")
+        .lean(),
+    ]);
+    const mineBy = new Map(mine.map((m) => [String(m.server), m]));
+
     return c.json({
-      servers,
+      servers: servers.map((sv) => {
+        const own = mineBy.get(String(sv._id));
+        return {
+          ...sv,
+          members: own ? [own] : [],
+          memberCount: counts.get(String(sv._id))?.active ?? 0,
+        };
+      }),
       totalPages: Math.ceil(totalServers / limit),
       currentPage: page,
       totalServers,

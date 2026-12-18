@@ -14,6 +14,17 @@ import redis from "../lib/redis.ts";
 // fast, hangs, or is simply slow.
 const REDIS_TIMEOUT_MS = 300;
 
+// Load tests only (Test/thesocial-loadtest/run-local.ps1 sets it). Turns off
+// every Redis rate limit so k6 measures the app, not the limiter. Must never
+// be set in a real deployment.
+const RATE_LIMIT_DISABLED = process.env.LOADTEST_DISABLE_RATE_LIMIT === "1"
+  && process.env.MONGO_URI === "mongodb://127.0.0.1:27993/loadtest?directConnection=true"
+  && process.env.REDIS_URL === "redis://127.0.0.1:29866"
+  && process.env.PORT === "8100";
+if (RATE_LIMIT_DISABLED) {
+  console.warn("[rateLimit] LOADTEST_DISABLE_RATE_LIMIT=1: ALL rate limits are OFF (load testing only)");
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("redis timeout")), ms);
@@ -135,6 +146,7 @@ return count
 `;
 
 export async function consumeRateLimit(key: string, windowMs: number, max: number): Promise<boolean> {
+  if (RATE_LIMIT_DISABLED) return true;
   try {
     const now = Date.now();
     const count = (await withTimeout(
@@ -155,6 +167,7 @@ export async function consumeRateLimit(key: string, windowMs: number, max: numbe
 }
 
 export const rateLimit = async (c: Context, next: Next) => {
+  if (RATE_LIMIT_DISABLED) return next();
   const ip = extractIp(c);
   const path = new URL(c.req.url).pathname;
   const { window, max } = getLimit(path);

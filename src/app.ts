@@ -146,6 +146,7 @@ app.get("/", (c) => c.text("TheSocial API"));
 // now surfaces as a failing deploy/restart instead of a silently-broken
 // "ok". Bounded timeout (see systemHealth.ts) keeps this fast regardless.
 app.get("/healthz", async (c) => {
+  c.header("Cache-Control", "no-store");
   const [mongo, redisHealth] = await Promise.all([checkMongoHealth(), checkRedisHealth()]);
   const healthy = mongo.healthy && redisHealth.healthy;
   if (!healthy) console.warn("[healthz] degraded:", { mongo, redis: redisHealth });

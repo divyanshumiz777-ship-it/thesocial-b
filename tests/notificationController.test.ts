@@ -47,7 +47,7 @@ beforeEach(() => {
 it("excludes historical voice recaps from the inbox and both unread counts", async () => {
   const query = {
     populate: vi.fn().mockReturnThis(), sort: vi.fn().mockReturnThis(),
-    skip: vi.fn().mockReturnThis(), limit: vi.fn().mockReturnThis(), lean: async () => [],
+    skip: vi.fn().mockReturnThis(), limit: vi.fn().mockReturnThis(), lean: async () => Array(20).fill({ read: false }),
   };
   vi.mocked(Notification.find).mockReturnValue(query as any);
   const ctx = { get: () => ({ id: RECIPIENT }), req: { query: () => undefined }, json: vi.fn() };
@@ -69,7 +69,7 @@ it("uses one full count for both unread-only totals, independent of page size", 
   vi.mocked(Notification.countDocuments).mockResolvedValueOnce(23);
   const ctx = {
     get: () => ({ id: RECIPIENT }),
-    req: { query: (key: string) => key === "unreadOnly" ? "true" : undefined },
+    req: { query: (key: string) => key === "unreadOnly" ? "true" : key === "page" ? "3" : undefined },
     json: vi.fn(),
   };
   await getNotifications(ctx as any);
@@ -79,6 +79,18 @@ it("uses one full count for both unread-only totals, independent of page size", 
   expect(ctx.json.mock.calls[0][0].pagination).toMatchObject({
     totalNotifications: 23, unreadCount: 23, totalPages: 2,
   });
+});
+
+it("counts a complete first page without database count queries", async () => {
+  vi.mocked(Notification.find).mockReturnValue({
+    populate: vi.fn().mockReturnThis(), sort: vi.fn().mockReturnThis(),
+    skip: vi.fn().mockReturnThis(), limit: vi.fn().mockReturnThis(),
+    lean: async () => [{ read: true }, { read: false }],
+  } as any);
+  const ctx = { get: () => ({ id: RECIPIENT }), req: { query: () => undefined }, json: vi.fn() };
+  await getNotifications(ctx as any);
+  expect(Notification.countDocuments).not.toHaveBeenCalled();
+  expect(ctx.json.mock.calls[0][0].pagination).toMatchObject({ totalNotifications: 2, unreadCount: 1 });
 });
 
 it("declares an index covering the unread badge filter", async () => {

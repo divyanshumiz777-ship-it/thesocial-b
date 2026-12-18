@@ -4,6 +4,23 @@ import { createPresence } from "../src/lib/presence.ts";
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
+it("sends only status overrides while retaining users during reconnect grace", async () => {
+  const { updatePresence: set, snapshot } = createPresence(vi.fn(), async () => {});
+  set("a", "web", "online");
+  set("b", "web", "idle");
+  set("c", "web", "dnd");
+  set("c", "web", null);
+  expect(snapshot()).toEqual({
+    onlineUserIds: ["a", "b", "c"],
+    statuses: { b: "idle", c: "dnd" },
+    ts: Date.now(),
+  });
+  set("b", "web", "online");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(snapshot()).toMatchObject({ onlineUserIds: ["a", "b"] });
+  expect(snapshot().statuses).toEqual({});
+});
+
 it("keeps another device online across duplicate departures and a quick return", async () => {
   const publish = vi.fn();
   const persist = vi.fn(async () => {});

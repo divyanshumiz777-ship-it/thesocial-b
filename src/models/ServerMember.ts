@@ -38,6 +38,12 @@ const ServerMemberSchema = new Schema<IServerMember>(
 );
 
 ServerMemberSchema.index({ server: 1, user: 1 }, { unique: true });
+ServerMemberSchema.index({ server: 1, _id: 1 });
+ServerMemberSchema.index({ server: 1, roles: 1, _id: 1 });
+
+// Member counts (lib/serverMembers.ts) read only this index instead of every
+// member document of a big server.
+ServerMemberSchema.index({ server: 1, "banned.isBanned": 1 });
 
 // The compound index above is keyed server-first, so it cannot serve a query
 // filtered on `user` alone — those collection-scan instead (confirmed via

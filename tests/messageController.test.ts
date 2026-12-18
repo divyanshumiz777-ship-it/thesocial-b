@@ -1,10 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("../src/models/Message.ts", () => ({
-  default: { findById: vi.fn(), find: vi.fn() },
+  default: { findById: vi.fn(), aggregate: vi.fn() },
 }));
 vi.mock("../src/models/User.ts", () => ({
-  default: { findById: vi.fn(), find: vi.fn() },
+  default: { findById: vi.fn(), find: vi.fn(), collection: { name: "users" } },
 }));
 vi.mock("../src/lib/cacheInvalidation.ts", () => ({
   invalidateAfterMessage: vi.fn(),
@@ -168,17 +168,6 @@ function mockChannelReadContext(viewerId: string) {
   return { c, calls };
 }
 
-function mockFindChain(resolvedMessages: any[]) {
-  const chain: any = {
-    sort: () => chain,
-    skip: () => chain,
-    limit: () => chain,
-    populate: () => chain,
-    then: (resolve: any) => resolve(resolvedMessages),
-  };
-  return chain;
-}
-
 describe("getMessagesByChannelId (channel messages)", () => {
   // Regression test for a confirmed bug: unlike dmController.ts's getDm
   // (which filters `deletedFor: { $ne: user.id }`), this query never
@@ -188,31 +177,55 @@ describe("getMessagesByChannelId (channel messages)", () => {
   beforeEach(() => {
     canReadChannel.mockReset();
     canReadChannel.mockResolvedValue(true);
+    (User.findById as any).mockReturnValue({ select: () => ({ lean: async () => ({ blockedUsers: [] }) }) });
+    (User.find as any).mockReturnValue({ lean: async () => [] });
   });
 
-  it("404s without reading anything when the viewer can't read the channel", async () => {
+  it("404s without reading messages when the viewer can't read the channel", async () => {
     canReadChannel.mockResolvedValue(false);
-    (Message.find as any).mockClear();
+    (Message.aggregate as any).mockClear();
 
     const { c, calls } = mockChannelReadContext(OTHER_USER_ID);
     await getMessagesByChannelId(c);
 
     expect(canReadChannel).toHaveBeenCalledWith(CHANNEL_ID, OTHER_USER_ID);
     expect(calls.at(-1)?.status).toBe(404);
-    expect(Message.find).not.toHaveBeenCalled();
+    expect(Message.aggregate).not.toHaveBeenCalled();
   });
 
-  it("excludes messages the viewer deleted for-me from the query filter", async () => {
-    (User.findById as any).mockReturnValue({ select: () => ({ lean: async () => ({ blockedUsers: [] }) }) });
-    (User.find as any).mockReturnValue({ lean: async () => [] });
-    (Message.find as any).mockReturnValue(mockFindChain([]));
+  it("shares pending block lookups only for the same viewer and refreshes after completion", async () => {
+    const find = vi.mocked(User.find);
+    find.mockClear();
+    (Message.aggregate as any).mockResolvedValue([{ sender: { _id: OTHER_USER_ID } }]);
+    const read = async (id: string) => {
+      const { c, calls } = mockChannelReadContext(id);
+      await getMessagesByChannelId(c);
+      expect(calls[0].status).toBe(200);
+      return calls[0].body.messages.length;
+    };
+    expect(await Promise.all([read(SENDER_ID), read(SENDER_ID), read(OTHER_USER_ID)])).toEqual([1, 1, 1]);
+    expect(find).toHaveBeenCalledTimes(2);
+    (User.find as any).mockReturnValueOnce({ lean: async () => [{ _id: OTHER_USER_ID }] });
+    expect(await read(SENDER_ID)).toBe(0);
+    expect(find).toHaveBeenCalledTimes(3);
+  });
 
-    const { c } = mockChannelReadContext(SENDER_ID);
-    await getMessagesByChannelId(c);
+  it("refills a shared opening page only for the viewer who deleted a message", async () => {
+    const deleted = { _id: MESSAGE_ID, deletedFor: [SENDER_ID] };
+    const replacement = { _id: "replacement" };
+    vi.mocked(Message.aggregate).mockClear();
+    (Message.aggregate as any).mockResolvedValueOnce([deleted])
+      .mockResolvedValueOnce([replacement]);
+    const a = mockChannelReadContext(SENDER_ID);
+    const b = mockChannelReadContext(OTHER_USER_ID);
+    await Promise.all([getMessagesByChannelId(a.c), getMessagesByChannelId(b.c)]);
+    expect(a.calls[0].body.messages).toEqual([replacement]);
+    expect(b.calls[0].body.messages).toEqual([deleted]);
+    expect(Message.aggregate).toHaveBeenCalledTimes(2);
 
-    expect(Message.find).toHaveBeenCalledWith(
-      expect.objectContaining({ channel: CHANNEL_ID, deletedFor: { $ne: SENDER_ID } }),
-    );
+    const filter = (Message.aggregate as any).mock.calls[1][0][0].$match;
+    expect(String(filter.channel)).toBe(CHANNEL_ID);
+    expect(String(filter.deletedFor.$ne)).toBe(SENDER_ID);
   });
 });
 

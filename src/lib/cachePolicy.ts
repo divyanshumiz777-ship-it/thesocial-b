@@ -32,6 +32,7 @@
 // The other affected routes (DM messages, conversations) are also skipped
 // so they always reflect the latest data on mount.
 export const CACHE_SKIP_PATH_PREFIXES: readonly string[] = [
+  "/healthz", // a cached success can mask an outage during deployment
   "/api/v1/message/get-messages/", // socket provides liveness
   "/api/v1/dm/get-dm/", // same
   "/api/v1/dm/groups/", // group info/members/messages — same rationale as
@@ -112,6 +113,10 @@ export const CACHE_SKIP_URL_SUBSTRINGS: readonly string[] = [
   "/api/v1/dm/send",
   "/api/v1/channel/send-message",
   "/socket.io",
+  // GET /server/:serverId/members: per-viewer, keyed by cursor/search, and must
+  // show role/ban changes at once. Never cached, so invalidateServer needs no
+  // extra keyspace SCAN for it.
+  "/members",
 ];
 
 export function isCacheSkippedPath(pathname: string): boolean {

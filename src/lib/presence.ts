@@ -49,5 +49,16 @@ export function createPresence(
     else pending.timer = setTimeout(finish, 2000);
   }
 
-  return { onlineUsers, updatePresence };
+  function snapshot() {
+    const onlineUserIds: string[] = [];
+    const statuses: Record<string, PresenceStatus> = Object.create(null);
+    for (const [id, entry] of onlineUsers) {
+      onlineUserIds.push(id);
+      // Web and mobile default listed users to online. Send only overrides.
+      if (entry.status !== "online") statuses[id] = entry.status;
+    }
+    return { onlineUserIds, statuses, ts: Date.now() };
+  }
+
+  return { onlineUsers, updatePresence, snapshot };
 }

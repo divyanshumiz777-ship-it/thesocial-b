@@ -9,6 +9,19 @@ interface JwtPayload {
   exp: number;
 }
 
+// Import the HMAC key once per secret. Hono still verifies each request,
+// including expiry, and the account and purpose gates below still run.
+let verifier: { secret: string; ready: Promise<ReturnType<typeof jwt>> } | undefined;
+function sessionVerifier(secret: string) {
+  if (verifier?.secret !== secret) {
+    const ready = crypto.subtle.importKey(
+      "raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"],
+    ).then(key => jwt({ secret: key, alg: "HS256" }));
+    verifier = { secret, ready };
+  }
+  return verifier.ready;
+}
+
 export const authMiddleware = async (c: Context, next: Next) => {
   const jwtSecret = process.env.JWT_SECRET as string;
 
@@ -17,10 +30,7 @@ export const authMiddleware = async (c: Context, next: Next) => {
     return c.json({ message: "Internal server configuration error" }, 500);
   }
 
-  const jwtVerifier = jwt({
-    secret: jwtSecret,
-    alg: "HS256",
-  });
+  const jwtVerifier = await sessionVerifier(jwtSecret);
 
   let rejectedPurpose = false;
   let inactiveAccount = false;

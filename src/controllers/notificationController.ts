@@ -144,16 +144,20 @@ export const getNotifications = async (
 
     const skip = (page - 1) * limit;
 
-    const [notifications, total, separateUnreadCount] = await Promise.all([
-      Notification.find(query)
+    const notifications = await Notification.find(query)
         .populate("sender", "name profilePic")
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
-        .lean(),
-      Notification.countDocuments(query),
-      unreadOnly ? undefined : Notification.countDocuments(unread),
-    ]);
+        .lean();
+    // A short first page is the whole inbox. Avoid two more database
+    // operations and give the client counts from the same snapshot.
+    const [total, separateUnreadCount] = page === 1 && notifications.length < limit
+      ? [notifications.length, unreadOnly ? undefined : notifications.filter(n => n.read === false).length]
+      : await Promise.all([
+          Notification.countDocuments(query),
+          unreadOnly ? undefined : Notification.countDocuments(unread),
+        ]);
     const unreadCount = separateUnreadCount ?? total;
 
     return c.json(

@@ -1,6 +1,17 @@
 import mongoose from "mongoose";
 
-export const MONGO_POOL_CONFIG = { maxPoolSize: 50, minPoolSize: 5 };
+// Max concurrent MongoDB operations per backend process. 50 was the
+// bottleneck in the local load test: at ~1,000 users requests queued for a
+// connection (get-messages p95 ~6 s, /healthz "mongo ping timeout"). Override
+// with MONGO_MAX_POOL_SIZE; keep (pool x backend processes) under the
+// database's connection limit (Atlas M0/M2/M5: 500).
+export const DEFAULT_MONGO_MAX_POOL_SIZE = 150;
+export function mongoMaxPoolSize(raw: string | undefined = process.env.MONGO_MAX_POOL_SIZE): number {
+  const n = Number.parseInt(String(raw ?? ""), 10);
+  if (!Number.isFinite(n)) return DEFAULT_MONGO_MAX_POOL_SIZE;
+  return Math.min(500, Math.max(10, n));
+}
+export const MONGO_POOL_CONFIG = { maxPoolSize: mongoMaxPoolSize(), minPoolSize: 5 };
 
 // Connection-pool observability for the admin system-health "dependencies"
 // view. CMAP events are client-side counters, always available regardless

@@ -8,6 +8,7 @@ import ChannelReadStatus from "../models/ChannelReadStatus.ts";
 import ServerMember from "../models/ServerMember.ts";
 import DiscordServer from "../models/DiscordServer.ts";
 import { canReadChannel } from "../lib/roomAccess.ts";
+import { hiddenUserIdsFor } from "../lib/serverMembers.ts";
 import { uploadOnCloudinary } from "../lib/cloudinary.ts";
 import { Buffer } from "node:buffer";
 import User from "../models/User.ts";
@@ -450,7 +451,7 @@ export const createMessage = async (c: Context) => {
     // .exec() rather than relying on .catch() alone to kick the Query off — a
     // Mongoose Query is lazy, and making execution explicit here means this
     // write can never silently stop happening.
-    void Channel.findByIdAndUpdate(channelId, {
+    void Channel.updateOne({ _id: channelId }, {
       $addToSet: { senders: senderId },
     })
       .exec()
@@ -467,6 +468,55 @@ export const createMessage = async (c: Context) => {
   }
 };
 
+async function fetchPage(channel: string, skip: number, limit: number, viewerId?: string) {
+  // Page on the channel/createdAt index before joining public sender fields.
+  // Aggregation does not apply Mongoose's ObjectId casts.
+  const rows = await Message.aggregate<{
+    deletedFor?: mongoose.Types.ObjectId[]; replyTo?: unknown; sender?: { _id: mongoose.Types.ObjectId };
+  }>([
+    { $match: {
+      channel: new mongoose.Types.ObjectId(channel),
+      ...(viewerId ? { deletedFor: { $ne: new mongoose.Types.ObjectId(viewerId) } } : {}),
+    } },
+    { $sort: { createdAt: -1 } },
+    { $skip: skip },
+    { $limit: limit },
+    { $lookup: {
+      from: User.collection.name, localField: "sender", foreignField: "_id",
+      pipeline: [{ $project: { name: 1, profilePic: 1 } }], as: "sender",
+    } },
+    { $set: { sender: { $ifNull: [{ $first: "$sender" }, null] } } },
+  ]);
+  if (rows.some(row => row.replyTo)) {
+    await Message.populate(rows, {
+      path: "replyTo", options: { lean: true },
+      populate: { path: "sender", select: "name profilePic" },
+    });
+  }
+  return rows;
+}
+
+// Share only overlapping reads of the newest page. Older offsets depend
+// on every prior deletion, so those always use the viewer-specific query.
+const openingPages = new Map<string, Promise<Awaited<ReturnType<typeof fetchPage>>>>();
+async function historyPage(channel: string, viewerId: string, skip: number, limit: number) {
+  if (!viewerId || !mongoose.Types.ObjectId.isValid(viewerId)) return null;
+  if (skip) return fetchPage(channel, skip, limit, viewerId);
+  const key = channel + ":" + limit;
+  let pending = openingPages.get(key);
+  if (!pending) {
+    pending = fetchPage(channel, 0, limit).finally(() => openingPages.delete(key));
+    openingPages.set(key, pending);
+  }
+  const page = await pending;
+  // Refill from Mongo so deletions never leave gaps or shift the next page.
+  const normalizedId = viewerId.toLowerCase();
+  if (page.some(m => m.deletedFor?.some(id => String(id).toLowerCase() === normalizedId))) {
+    return fetchPage(channel, 0, limit, viewerId);
+  }
+  return page;
+}
+
 export const getMessagesByChannelId = async (c: Context) => {
   const { channelId } = c.req.param();
   const viewer = c.get("user");
@@ -482,35 +532,17 @@ export const getMessagesByChannelId = async (c: Context) => {
   }
   // Channel history had no access check at all: any signed-in user could
   // read any channel — private servers included — given its id.
-  if (!(await canReadChannel(channelId, viewer?.id))) {
-    return c.json({ error: "Channel not found" }, 404);
-  }
   try {
-    // Block enforcement was inconsistent: enforced in shared member lists
-    // and DM calls, but never here — a blocked harasser's messages still
-    // rendered verbatim in any channel you both belonged to. Same
-    // both-directions convention as getServerById's hiddenUserIds.
-    //
-    // The block filter is applied in memory after the fetch, so the message
-    // page doesn't depend on the block lookups and all three go out at once
-    // (the page used to wait for them).
-    const [viewerDoc, blockedByOthers, messages] = await Promise.all([
-      User.findById(viewer?.id).select("blockedUsers").lean(),
-      User.find({ blockedUsers: viewer?.id }, "_id").lean(),
-      Message.find({ channel: channelId, deletedFor: { $ne: viewer?.id } })
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .populate("sender", "name profilePic")
-        .populate({
-          path: "replyTo",
-          populate: { path: "sender", select: "name profilePic" },
-        }),
+    // Fetch the viewer's block list alongside authorization. Only start
+    // reading messages once access has been granted.
+    const [hiddenUserIds, messages] = await Promise.all([
+      hiddenUserIdsFor(viewer?.id),
+      canReadChannel(channelId, viewer?.id).then((allowed) => {
+        if (!allowed) return null;
+        return historyPage(channelId, viewer?.id, skip, limit);
+      }),
     ]);
-    const hiddenUserIds = new Set<string>([
-      ...(viewerDoc?.blockedUsers ?? []).map((u: any) => u.toString()),
-      ...blockedByOthers.map((u) => u._id.toString()),
-    ]);
+    if (!messages) return c.json({ error: "Channel not found" }, 404);
 
     const visible = hiddenUserIds.size
       ? messages.filter((m: any) => !hiddenUserIds.has(m.sender?._id?.toString()))

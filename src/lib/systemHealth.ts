@@ -68,17 +68,33 @@ function requestMetricKey(date: Date): string {
   return `sysm:req:${minuteBucket(date)}`;
 }
 
-/** Called once per request, after the response status/duration are known. */
-export async function writeMetricSample(status: number, durationMs: number): Promise<void> {
+// Aggregate the same counters locally for up to 100ms. Keep each sample in
+// its original UTC minute, even if the flush crosses a minute boundary.
+const batches = new Map<string, Map<string, number>>();
+export function writeMetricSample(status: number, durationMs: number): void {
   const key = requestMetricKey(new Date());
-  const pipeline = redis.pipeline();
-  pipeline.hincrby(key, "total", 1);
-  if (status >= 500) pipeline.hincrby(key, "err", 1);
-  else if (status >= 400) pipeline.hincrby(key, "4xx", 1);
-  pipeline.hincrby(key, "dur_sum_ms", Math.max(0, Math.round(durationMs)));
-  pipeline.hincrby(key, latencyBucketField(durationMs), 1);
-  pipeline.expire(key, METRIC_KEY_TTL_SECONDS);
+  let batch = batches.get(key);
+  if (!batch) {
+    batch = new Map();
+    batches.set(key, batch);
+    setTimeout(() => void flushMetrics(key), 100).unref();
+  }
+  const increment = (field: string, value = 1) => batch.set(field, (batch.get(field) ?? 0) + value);
+  increment("total");
+  if (status >= 500) increment("err");
+  else if (status >= 400) increment("4xx");
+  increment("dur_sum_ms", Math.max(0, Math.round(durationMs)));
+  increment(latencyBucketField(durationMs));
+}
+
+async function flushMetrics(key: string) {
+  const batch = batches.get(key);
+  batches.delete(key);
+  if (!batch) return;
   try {
+    const pipeline = redis.pipeline();
+    for (const [field, count] of batch) pipeline.hincrby(key, field, count);
+    pipeline.expire(key, METRIC_KEY_TTL_SECONDS);
     await withTimeout(pipeline.exec(), METRIC_IO_TIMEOUT_MS, "metric write");
   } catch {
     // Fail open — a slow/down Redis must never affect a real request.
@@ -202,7 +218,14 @@ export interface DependencyHealth {
   error?: string;
 }
 
-export async function checkRedisHealth(): Promise<DependencyHealth> {
+// Share concurrent probes only. The next request after completion always
+// checks again, including after a failure. Keep the existing ping deadline.
+export function sharedProbe<T>(probe: () => Promise<T>) {
+  let pending: Promise<T> | undefined;
+  return () => pending ??= probe().finally(() => { pending = undefined; });
+}
+
+export const checkRedisHealth = sharedProbe(async (): Promise<DependencyHealth> => {
   const start = Date.now();
   try {
     await withTimeout(redis.ping(), HEALTH_CHECK_TIMEOUT_MS, "redis ping");
@@ -210,9 +233,9 @@ export async function checkRedisHealth(): Promise<DependencyHealth> {
   } catch (err) {
     return { healthy: false, latencyMs: null, error: err instanceof Error ? err.message : "unknown error" };
   }
-}
+});
 
-export async function checkMongoHealth(): Promise<DependencyHealth> {
+export const checkMongoHealth = sharedProbe(async (): Promise<DependencyHealth> => {
   const start = Date.now();
   try {
     if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
@@ -223,7 +246,7 @@ export async function checkMongoHealth(): Promise<DependencyHealth> {
   } catch (err) {
     return { healthy: false, latencyMs: null, error: err instanceof Error ? err.message : "unknown error" };
   }
-}
+});
 
 // ── Connected sockets ────────────────────────────────────────────────────
 

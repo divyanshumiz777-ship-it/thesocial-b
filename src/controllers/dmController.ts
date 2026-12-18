@@ -990,6 +990,7 @@ export const getHiddenConversations = async (c: Context) => {
       .sort({ updatedAt: -1 })
       .lean()) as any[];
 
+    if (!conversations.length) return c.json({ conversations: [] }, 200);
     // A chat that is both hidden and locked stays out of this list too —
     // showing it here would reveal the locked chat.
     const { loadChatLock } = await import("../lib/chatLock.ts");
@@ -1359,10 +1360,10 @@ export const getBlockedUsers = async (c: Context) => {
   const currentUser = c.get("user");
 
   try {
-    const user = await User.findById(currentUser.id).populate(
+    const user = await User.findById(currentUser.id).select("blockedUsers").populate(
       "blockedUsers",
       "name username profilePic about"
-    );
+    ).lean();
 
     if (!user) {
       return c.json({ error: "User not found" }, 404);

@@ -1,8 +1,10 @@
 import { cache } from "./redis.ts";
 import { canMatchCachedKey } from "./cachePolicy.ts";
+import { invalidateMemberCount } from "./memberCounts.ts";
 
 export class CacheInvalidator {
   static async invalidateServer(serverId: string) {
+    invalidateMemberCount(serverId);
     const patterns = [
       `cache:*:/api/v1/server/get-server/${serverId}*`,
       `cache:*:/api/v1/user/user-servers*`,

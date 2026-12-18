@@ -34,6 +34,16 @@ import {
 import AuditLog from "../models/AuditLog.ts";
 import { invalidateAfterServerUpdate } from "../lib/cacheInvalidation.ts";
 import ServerMember from "../models/ServerMember.ts";
+import {
+  MEMBER_PAGE_MAX,
+  countMembers,
+  findViewerMembership,
+  hiddenUserIdsFor,
+  loadMemberPage,
+  loadMemberPreview,
+  memberUserId,
+  sanitizeMember,
+} from "../lib/serverMembers.ts";
 
 export const searchServers = async (c: Context) => {
   const viewerId = c.get("user")?.id as string | undefined;
@@ -118,7 +128,8 @@ export const getAuditLogs = async (c: Context) => {
     !!(await ServerMember.exists({
       server: serverId,
       user: user.id,
-      roles: { $in: ["owner", "admin", "mod"] },
+      "banned.isBanned": { $ne: true },
+      roles: { $in: ["admin", "mod"] },
     }));
   if (!isOwner && !isAdmin) {
     return c.json({ error: "Permission denied" }, 403);
@@ -126,7 +137,21 @@ export const getAuditLogs = async (c: Context) => {
   const logs = await AuditLog.find({ server: serverId })
     .sort({ createdAt: -1 })
     .lean();
-  return c.json({ logs }, 200);
+  // Display names for performedBy/targetUser. Clients used to look these up
+  // in get-server's member list, which is now only a preview.
+  const userIds = new Set<string>();
+  for (const log of logs as Array<{ performedBy?: unknown; targetUser?: unknown }>) {
+    if (log.performedBy) userIds.add(String(log.performedBy));
+    if (log.targetUser) userIds.add(String(log.targetUser));
+  }
+  const userDocs = userIds.size
+    ? await User.find({ _id: { $in: [...userIds].filter((id) => mongoose.Types.ObjectId.isValid(id)) } })
+        .select("name profilePic")
+        .lean()
+    : [];
+  const users: Record<string, { name?: string; profilePic?: string }> = {};
+  for (const u of userDocs) users[String(u._id)] = { name: u.name, profilePic: u.profilePic };
+  return c.json({ logs, users }, 200);
 };
 export const kickUser = async (c: Context) => {
   const { serverId, userId } = c.req.param();
@@ -406,6 +431,36 @@ async function resolveServerCategories(
   }));
 }
 
+// Coalesce overlapping server reads only. Membership and block checks
+// remain per viewer, with no retained result after a read finishes.
+function readOverview(serverId: string) {
+  return Promise.all([
+    DiscordServer.findById(serverId)
+      // The embedded roster is replaced by the ServerMember list below, so
+      // it isn't fetched at all.
+      .select("-members")
+      .populate({ path: "owner", select: "name profilePic" })
+      .lean(),
+    // Categories and channels are fetched by server id in this same round
+    // trip rather than through the nested categories → channels populate,
+    // which added two more dependent round trips. Stitched back into
+    // stored order by resolveServerCategories below.
+    Category.find({ server: serverId }).lean(),
+    // The channel history endpoint serves messages. Don't serialize every
+    // historical sender ID into every community overview.
+    Channel.find({ server: serverId }).select("-senders").lean(),
+  ]);
+}
+
+const pendingOverviews = new Map<string, ReturnType<typeof readOverview>>();
+function serverOverview(serverId: string) {
+  let pending = pendingOverviews.get(serverId);
+  if (!pending) {
+    pending = readOverview(serverId).finally(() => pendingOverviews.delete(serverId));
+    pendingOverviews.set(serverId, pending);
+  }
+  return pending;
+}
 export const getServerById = async (c: Context) => {
   const { id: serverId } = c.req.param();
   const viewer = c.get("user");
@@ -418,33 +473,19 @@ export const getServerById = async (c: Context) => {
     logger.debug({ serverId }, "getServerById: querying server");
 
     const [
-      serverDoc,
-      serverCategories,
-      serverChannels,
-      serverMembersRaw,
-      viewerBlocked,
-      blockedByOthers,
+      [serverDoc, serverCategories, serverChannels],
+      viewerMembership,
+      hiddenUserIds,
     ] = await Promise.all([
-      DiscordServer.findById(serverId)
-        // The embedded roster is replaced by the ServerMember list below, so
-        // it isn't fetched at all.
-        .select("-members")
-        .populate({ path: "owner", select: "name profilePic" })
-        .lean(),
-      // Categories and channels are fetched by server id in this same round
-      // trip rather than through the nested categories → channels populate,
-      // which added two more dependent round trips. Stitched back into
-      // stored order by resolveServerCategories below.
-      Category.find({ server: serverId }).lean(),
-      Channel.find({ server: serverId }).lean(),
-      ServerMember.find({ server: serverId })
-        .populate("user", "name profilePic")
-        .lean(),
-      User.findById(viewer?.id).select("blockedUsers").lean(),
+      serverOverview(serverId),
+      // Only the viewer's own row here. The member list is a bounded
+      // preview (loadMemberPreview below); the full list is paged through
+      // GET /server/:serverId/members. See lib/serverMembers.ts.
+      findViewerMembership(serverId, viewer?.id),
       // Both directions, matching the block-enforcement convention used by
       // searchUsers/getAllUsers: a blocked relationship hides you from each
       // other everywhere, including shared community member lists.
-      User.find({ blockedUsers: viewer?.id }, "_id").lean(),
+      hiddenUserIdsFor(viewer?.id),
     ]);
 
     if (!serverDoc) {
@@ -458,13 +499,10 @@ export const getServerById = async (c: Context) => {
     // id. Non-members of a non-public server now get only the card needed
     // to request to join; ban/mute details and join requests are for staff.
     const ownerId = String((serverDoc.owner as { _id?: unknown } | null)?._id ?? serverDoc.owner ?? "");
-    const viewerMembership = serverMembersRaw.find(
-      (m: any) => String(m.user?._id ?? m.user) === viewer?.id,
-    ) as { roles?: string[]; banned?: { isBanned?: boolean } } | undefined;
     const isOwner = ownerId === viewer?.id;
     const isActiveMember = !!viewerMembership && !viewerMembership.banned?.isBanned;
     const isStaff =
-      isOwner || !!viewerMembership?.roles?.some((r) => r === "admin" || r === "mod");
+      isOwner || (isActiveMember && !!viewerMembership?.roles?.some((r) => r === "admin" || r === "mod"));
 
     if (serverDoc.visibility !== "public" && !isOwner && !isActiveMember) {
       return c.json(
@@ -476,7 +514,7 @@ export const getServerById = async (c: Context) => {
             imageUrl: serverDoc.imageUrl,
             visibility: serverDoc.visibility,
             owner: serverDoc.owner,
-            memberCount: serverMembersRaw.filter((m: any) => !m.banned?.isBanned).length,
+            memberCount: (await countMembers(serverId)).active,
             categories: [],
             members: [],
             restricted: true,
@@ -486,33 +524,20 @@ export const getServerById = async (c: Context) => {
       );
     }
 
+    const [resolvedCategories, preview] = await Promise.all([
+      serverDoc.categories &&
+        resolveServerCategories(serverDoc.categories, serverCategories, serverChannels),
+      loadMemberPreview(serverId, viewerMembership),
+    ]);
     const server = {
       ...serverDoc,
       // A missing/null `categories` passes through untouched, as populate did.
-      categories:
-        serverDoc.categories &&
-        (await resolveServerCategories(
-          serverDoc.categories,
-          serverCategories,
-          serverChannels
-        )),
+      categories: resolvedCategories,
     };
 
-    const hiddenUserIds = new Set<string>([
-      ...(viewerBlocked?.blockedUsers ?? []).map((u) => u.toString()),
-      ...blockedByOthers.map((u) => u._id.toString()),
-    ]);
-    const serverMembers = serverMembersRaw
-      .filter((m: any) => !hiddenUserIds.has(m.user?._id?.toString()))
-      .map((m: any) =>
-        isStaff
-          ? m
-          : {
-              ...m,
-              banned: m.banned ? { isBanned: m.banned.isBanned } : m.banned,
-              muted: m.muted ? { isMuted: m.muted.isMuted, expiresAt: m.muted.expiresAt } : m.muted,
-            },
-      );
+    const serverMembers = preview.members
+      .filter((m) => !hiddenUserIds.has(memberUserId(m)))
+      .map((m) => sanitizeMember(m, isStaff));
 
     const cats = (server.categories as unknown) as Array<{ _id: unknown; name?: string; channels: unknown[] }>;
     logger.debug(
@@ -538,12 +563,70 @@ export const getServerById = async (c: Context) => {
         server: {
           ...(isStaff ? server : visibleServer),
           members: serverMembers,
+          memberCount: preview.memberCount,
+          membersTruncated: preview.membersTruncated,
         },
       },
       200,
     );
   } catch (error) {
     logger.error({ serverId, error: String(error) }, "getServerById: internal error");
+    return c.json({ error: "Internal server error" }, 500);
+  }
+};
+
+/**
+ * GET /server/:serverId/members?limit=&cursor=&q=&ids=
+ * Pages through a server's full member list (get-server only returns a
+ * preview). Same visibility rules as get-server: anyone for a public server,
+ * otherwise the owner and active members only. ?q= searches name/username,
+ * ?ids= (comma-separated user ids, max 100) looks up specific members.
+ */
+export const getServerMembers = async (c: Context) => {
+  const { serverId } = c.req.param();
+  const viewer = c.get("user");
+  if (!mongoose.Types.ObjectId.isValid(serverId)) {
+    return c.json({ error: "Invalid server id" }, 400);
+  }
+  try {
+    const cursor = c.req.query("cursor");
+    if (cursor !== undefined && !mongoose.Types.ObjectId.isValid(cursor)) {
+      return c.json({ error: "Invalid member cursor" }, 400);
+    }
+    const ids = c.req.query("ids")?.split(",").map((id) => id.trim());
+    if (ids && (ids.length > MEMBER_PAGE_MAX || ids.some((id) => !mongoose.Types.ObjectId.isValid(id)))) {
+      return c.json({ error: "Invalid member ids" }, 400);
+    }
+    const [serverDoc, viewerMembership] = await Promise.all([
+      DiscordServer.findById(serverId).select("owner visibility").lean(),
+      ServerMember.findOne({ server: serverId, user: viewer.id }).select("roles banned.isBanned").lean(),
+    ]);
+    if (!serverDoc) return c.json({ error: "Server not found" }, 404);
+    const isOwner = String(serverDoc.owner ?? "") === viewer?.id;
+    const isActiveMember = !!viewerMembership && !viewerMembership.banned?.isBanned;
+    if (serverDoc.visibility !== "public" && !isOwner && !isActiveMember) {
+      return c.json({ error: "Not a member of this server" }, 403);
+    }
+    const isStaff =
+      isOwner || (isActiveMember && !!viewerMembership?.roles?.some((r) => r === "admin" || r === "mod"));
+
+    const page = await loadMemberPage(serverId, {
+      limit: clampInt(c.req.query("limit"), 50, 1, MEMBER_PAGE_MAX),
+      cursor,
+      hiddenUserIds: await hiddenUserIdsFor(viewer.id),
+      q: c.req.query("q") ?? null,
+      ids,
+    });
+    return c.json(
+      {
+        members: page.members
+          .map((m) => sanitizeMember(m, isStaff)),
+        nextCursor: page.nextCursor,
+      },
+      200,
+    );
+  } catch (error) {
+    logger.error({ serverId, error: String(error) }, "getServerMembers: internal error");
     return c.json({ error: "Internal server error" }, 500);
   }
 };
