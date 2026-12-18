@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import Conversation, { type MediaState } from "../../models/Conversation.ts";
 import Message from "../../models/Message.ts";
 import UserReport from "../../models/UserReport.ts";
+import { PLATFORM_EVENTS } from "../../constants/platformEvents.ts";
 
 /**
  * Image sharing in matched chats (CLAUDE.md §6.4):
@@ -169,4 +170,42 @@ export async function checkMatchAttachmentPolicy(
     }
   }
   return null;
+}
+
+/** Words the eligibility count sees (same rule as computeEligibility's /\S+/). */
+export function countWords(text: unknown): number {
+  return typeof text === "string" ? (text.match(/\S+/g) ?? []).length : 0;
+}
+
+/** Can a sent message with `content` move the "You n/20 · Them n/20" progress? */
+export function countsTowardMedia(content: unknown): boolean {
+  return countWords(content) >= MEDIA_MIN_WORDS;
+}
+
+// States whose progress or eligibility a message change can move. Agreed,
+// revoked and requested-by-one chats only change through allow/revoke/report.
+const PROGRESS_STATES: ReadonlySet<string> = new Set(["locked", "eligible", "requested"]);
+
+type Emitter = { to: (room: string) => { emit: (event: string, payload: unknown) => unknown } };
+
+/**
+ * After a message in a matched chat is sent, edited or deleted: re-check the
+ * image rules (persisting locked <-> eligible) and push `media:state` to both
+ * people. Both clients refetch the progress on that event, so the
+ * "You n/20 · Them n/20" banner updates live instead of on the next reload.
+ * Fire-and-forget: never delays or fails the message request itself.
+ */
+export function notifyMatchMediaProgress(io: Emitter | null | undefined, conversationId: unknown): void {
+  if (!io || !conversationId || !mongoose.Types.ObjectId.isValid(String(conversationId))) return;
+  void (async () => {
+    const conv = await Conversation.findById(String(conversationId))
+      .select("participants kind matchStatus matchedAt mediaState")
+      .lean<MatchConversation | null>();
+    if (!conv || !isMatchChat(conv) || conv.matchStatus !== "active") return;
+    if (!PROGRESS_STATES.has(conv.mediaState ?? "locked")) return;
+    const { state } = await refreshMediaState(conv);
+    for (const uid of conv.participants) {
+      io.to(String(uid)).emit(PLATFORM_EVENTS.MEDIA_STATE, { chatId: String(conv._id), mediaState: state });
+    }
+  })().catch((err) => console.error("[matchMedia] progress update failed:", (err as Error)?.message));
 }

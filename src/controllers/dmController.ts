@@ -1,7 +1,13 @@
 import { requestSilentDelivery } from "../lib/fcmPush.ts";
 import { getPublicWebUrl } from "../lib/corsOrigins.ts";
 import { Context } from "hono";
-import { checkMatchAttachmentPolicy, isMatchChat, type MatchConversation } from "../lib/crush/matchMedia.ts";
+import {
+  checkMatchAttachmentPolicy,
+  countsTowardMedia,
+  isMatchChat,
+  notifyMatchMediaProgress,
+  type MatchConversation,
+} from "../lib/crush/matchMedia.ts";
 import mongoose from "mongoose";
 import Conversation, { pairKey } from "../models/Conversation.ts";
 import Message from "../models/Message.ts";
@@ -334,6 +340,10 @@ export const createDm = async (c: Context) => {
         senderId: senderId.toString(),
         messageId: newMessage._id,
       });
+      // Matched chat: a 3+ word message moves the image-unlock progress.
+      if (isActiveMatch && countsTowardMedia(content)) {
+        notifyMatchMediaProgress(io, conversation._id);
+      }
     }
 
     // Every OTHER notification type in this app (calls, mentions, group-add,
@@ -665,7 +675,7 @@ export const editMessage = async (c: Context) => {
           populate: { path: "sender", select: "name profilePic" },
         }),
       io
-        ? Conversation.findById(conversationId).select("participants")
+        ? Conversation.findById(conversationId).select("participants kind")
         : Promise.resolve(null),
     ]);
 
@@ -678,6 +688,10 @@ export const editMessage = async (c: Context) => {
 
     if (io) {
       io.to(conversationId).emit("messageUpdated", updatedMessage);
+      // An edit can change a message's word count (matched-chat progress).
+      if ((conversation as { kind?: string } | null)?.kind === "match") {
+        notifyMatchMediaProgress(io, conversationId);
+      }
 
       emitConversationActivity(io, conversation?.participants ?? [], {
         conversationId,
@@ -720,7 +734,7 @@ export const deleteMessage = async (c: Context) => {
     // body, so the message read's failure (e.g. a value that passes isValid
     // but not the query cast) only surfaces after those checks.
     const [conversation, readMessage] = await Promise.all([
-      Conversation.findById(conversationId).select("participants"),
+      Conversation.findById(conversationId).select("participants kind"),
       deferFailure(Message.findById(messageId)),
     ]);
     if (!conversation) return c.json({ error: "Conversation not found" }, 404);
@@ -771,6 +785,10 @@ export const deleteMessage = async (c: Context) => {
           messageId,
           type: "for-everyone",
         });
+        // Deleted messages stop counting toward matched-chat progress.
+        if ((conversation as { kind?: string } | null)?.kind === "match") {
+          notifyMatchMediaProgress(io, conversationId);
+        }
 
         // Reuses the participants read at the top of this handler.
         emitConversationActivity(io, conversation.participants ?? [], {

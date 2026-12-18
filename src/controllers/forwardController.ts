@@ -13,6 +13,13 @@ import { invalidateAfterMessage, invalidateAfterDM } from "../lib/cacheInvalidat
 import CacheInvalidator from "../lib/cacheInvalidation.ts";
 import { fireWebhooksForEvent } from "../lib/webhookEvents.ts";
 import { emitConversationActivity } from "./dmController.ts";
+import {
+  checkMatchAttachmentPolicy,
+  countsTowardMedia,
+  isMatchChat,
+  notifyMatchMediaProgress,
+  type MatchConversation,
+} from "../lib/crush/matchMedia.ts";
 
 // Everything the forward-destination picker needs in one round trip: DMs,
 // group DMs, and servers with their (text-only — you can't forward a
@@ -252,6 +259,20 @@ export const forwardMessage = async (c: Context) => {
               if (dmBlocked) return { target, ok: false, error: "Direct messages are disabled in a community you share" };
             }
 
+            // Matched chats: the same image lock as createDm (CLAUDE.md §6.4).
+            // Forwarding used to skip it, so a friend+match could forward an
+            // image into a chat whose images were still locked.
+            const matchConv = conv as unknown as MatchConversation;
+            const forwardedUploads = (source.attachmentsV2 ?? []) as Array<{ type?: unknown; mimeType?: unknown }>;
+            const hasFiles = forwardedUploads.length > 0 || (source.attachments ?? []).length > 0;
+            if (isMatchChat(matchConv) && hasFiles) {
+              const denied = await checkMatchAttachmentPolicy(
+                matchConv,
+                forwardedUploads.length > 0 ? forwardedUploads : (source.attachments ?? []).map(() => ({})),
+              );
+              if (denied) return { target, ok: false, error: denied.error };
+            }
+
             const newMessage = await Message.create({
               content: source.content,
               sender: requester.id,
@@ -272,6 +293,9 @@ export const forwardMessage = async (c: Context) => {
                 messageId: newMessage._id.toString(),
                 lastMessage: populated,
               });
+              if (isMatchChat(matchConv) && countsTowardMedia(source.content)) {
+                notifyMatchMediaProgress(io, conv._id);
+              }
             }
             await invalidateAfterDM(conv._id.toString(), requester.id);
 
