@@ -35,7 +35,7 @@ vi.mock("../src/lib/redis.ts", () => ({
 }));
 
 import cacheMiddleware from "../src/middleware/cacheMiddleware";
-import { CacheInvalidator } from "../src/lib/cacheInvalidation";
+import { CacheInvalidator, invalidateViewerRoute, VIEWER_ROUTES } from "../src/lib/cacheInvalidation";
 import { cache } from "../src/lib/redis.ts";
 import { canMatchCachedKey, isCacheSkippedPath } from "../src/lib/cachePolicy.ts";
 
@@ -233,5 +233,42 @@ describe("CacheInvalidator — skips SCANs that can never match", () => {
     expect(cache.delPattern).toHaveBeenCalledTimes(1);
     expect(cache.delPattern).toHaveBeenCalledWith(`cache:${USER_A}:*`);
     expect(store.has(`cache:${USER_A}:/api/v1/follow/x/status`)).toBe(false);
+  });
+});
+
+describe("dashboard routes cached per viewer", () => {
+  it("caches nicknames and blocked users, but no other /friends/ route", () => {
+    expect(isCacheSkippedPath("/api/v1/friends/nicknames")).toBe(false);
+    expect(isCacheSkippedPath("/api/v1/dm/blocked-users")).toBe(false);
+    expect(isCacheSkippedPath("/api/v1/digest/catch-me-up/eligibility")).toBe(false);
+    expect(isCacheSkippedPath("/api/v1/friends/requests/pending")).toBe(true);
+    expect(isCacheSkippedPath("/api/v1/friends/")).toBe(true);
+    expect(isCacheSkippedPath("/api/v1/friends/nicknames/extra")).toBe(true);
+  });
+
+  it("a write deletes exactly that viewer's cached copy", async () => {
+    for (const [viewer, token] of [[USER_A, tokenA], [USER_B, tokenB]] as const) {
+      const { c, next } = makeContext({ path: VIEWER_ROUTES.blockedUsers, token, responseBody: { viewer } });
+      await cacheMiddleware(c, next);
+    }
+    expect(store.has(`cache:${USER_A}:${VIEWER_ROUTES.blockedUsers}`)).toBe(true);
+
+    await invalidateViewerRoute(USER_A, VIEWER_ROUTES.blockedUsers);
+
+    expect(store.has(`cache:${USER_A}:${VIEWER_ROUTES.blockedUsers}`)).toBe(false);
+    expect(store.has(`cache:${USER_B}:${VIEWER_ROUTES.blockedUsers}`)).toBe(true);
+    expect(cache.delPattern).not.toHaveBeenCalled();
+  });
+
+  it("stores eligibility for 30 s and nicknames for 60 s", async () => {
+    for (const path of [VIEWER_ROUTES.catchMeUpEligibility, VIEWER_ROUTES.nicknames]) {
+      const { c, next } = makeContext({ path, token: tokenA, responseHeaders: { "cache-control": "private, no-cache" } });
+      await cacheMiddleware(c, next);
+    }
+    const ttls = vi.mocked(cache.setIfReady).mock.calls.map(([key, , ttl]) => [key, ttl]);
+    expect(ttls).toEqual([
+      [`cache:${USER_A}:${VIEWER_ROUTES.catchMeUpEligibility}`, 30],
+      [`cache:${USER_A}:${VIEWER_ROUTES.nicknames}`, 60],
+    ]);
   });
 });

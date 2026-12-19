@@ -60,6 +60,20 @@ export function markAccountStatus(userId: string, status: AccountStatus): void {
   }
 }
 
+/** Set only with several worker processes (server.ts): tells the other
+ * workers' caches about a status change made on this one. */
+let broadcastStatus: ((userId: string, status: AccountStatus) => void) | null = null;
+export function setAccountStatusBroadcast(fn: ((userId: string, status: AccountStatus) => void) | null): void {
+  broadcastStatus = fn;
+}
+
+/** An account's status just changed: update this cache (and every other
+ * worker's, when there are several). Cache fills use markAccountStatus. */
+export function changeAccountStatus(userId: string, status: AccountStatus): void {
+  markAccountStatus(userId, status);
+  broadcastStatus?.(userId, status);
+}
+
 const pendingStatus = new Map<string, Promise<boolean>>();
 export async function isSessionAccountActive(userId: string): Promise<boolean> {
   const hit = statusCache.get(userId);
@@ -128,7 +142,7 @@ export async function reactivateIfDeactivated(user: {
   user.deactivatedAt = null;
   await user.save();
   await restoreReelsHiddenByDeactivation(id);
-  markAccountStatus(id, "active");
+  changeAccountStatus(id, "active");
   // Deactivation removed the profile from the assistant's index.
   if (isChatServiceEnabled()) void forwardIngestDocument("user", id);
 }

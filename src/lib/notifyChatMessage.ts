@@ -10,12 +10,45 @@ import User from "../models/User.ts";
 import { LOCKED_CHAT_NOTIFICATION } from "./chatLock.ts";
 import { requestSilentDelivery } from "./fcmPush.ts";
 import redis from "./redis.ts";
+import { LARGE_SERVER_MEMBERS, effectiveServerLevel } from "../packages/shared/notificationDefaults.ts";
 
 type Audience =
   | { groupId: string; name: string; ids: Set<string> }
-  | { serverId: string; channelId: string; name: string; ids: Set<string> };
+  | { serverId: string; channelId: string; name: string; ids: Set<string>; memberCount: number };
 
-async function audience(message: Pick<IMessage, "sender" | "groupId" | "channel" | "server">): Promise<Audience | null> {
+// Both lookups run once per message in a busy server, so they are cached
+// briefly per process. A stale count only matters right at the size limit; a
+// new "All messages" choice is applied at once on the instance that saved it
+// (forgetServerNotificationChoice) and within a minute everywhere else.
+const CACHE_MS = 60_000;
+const memberCountCache = new Map<string, { value: number; at: number }>();
+const allLevelCache = new Map<string, { value: string[]; at: number }>();
+
+async function cached<T>(cache: Map<string, { value: T; at: number }>, key: string, load: () => Promise<T>) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.value;
+  const value = await load();
+  cache.set(key, { value, at: Date.now() });
+  if (cache.size > 5000) cache.delete(cache.keys().next().value!);
+  return value;
+}
+
+const memberCount = (serverId: string) => cached(memberCountCache, serverId, () =>
+  ServerMember.countDocuments({ server: serverId, "banned.isBanned": { $ne: true } }));
+
+// Users who chose "All messages" for this server themselves.
+const allLevelUsers = (serverId: string) => cached(allLevelCache, serverId, async () =>
+  (await User.find({ [`settings.serverNotificationOverrides.${serverId}.level`]: "all" }).select("_id").lean())
+    .map(user => String(user._id)));
+
+export function forgetServerNotificationChoice(serverId: string) {
+  allLevelCache.delete(serverId);
+}
+
+async function audience(
+  message: Pick<IMessage, "sender" | "groupId" | "channel" | "server">,
+  mentions: Set<string>,
+): Promise<Audience | null> {
   const sender = String(message.sender);
   if (message.groupId) {
     if (message.channel || message.server) return null;
@@ -34,9 +67,18 @@ async function audience(message: Pick<IMessage, "sender" | "groupId" | "channel"
     DiscordServer.findById(serverId).select("owner").lean(),
   ]);
   if (!channel || !server) return null;
-  const members = await ServerMember.find({ server: serverId }).select("user banned.isBanned muted").lean();
+  // A big server only notifies mentions and people who chose "All messages"
+  // for it, so only those members (and the sender, for the mute check) are
+  // loaded instead of the whole roster.
+  const count = await memberCount(serverId);
+  const candidates = count > LARGE_SERVER_MEMBERS
+    ? new Set([sender, ...mentions, ...(await allLevelUsers(serverId))])
+    : null;
+  const members = await ServerMember.find(candidates
+    ? { server: serverId, user: { $in: [...candidates] } }
+    : { server: serverId }).select("user banned.isBanned muted").lean();
   const ids = new Set<string>();
-  if (server.owner) ids.add(String(server.owner));
+  if (server.owner && (!candidates || candidates.has(String(server.owner)))) ids.add(String(server.owner));
   for (const member of members) {
     const id = String(member.user);
     if (member.banned?.isBanned) {
@@ -48,7 +90,7 @@ async function audience(message: Pick<IMessage, "sender" | "groupId" | "channel"
     if (id === sender && mute?.isMuted && (!mute.expiresAt || mute.expiresAt > new Date())) return null;
     ids.add(id);
   }
-  return ids.has(sender) ? { serverId, channelId, name: channel.name, ids } : null;
+  return ids.has(sender) ? { serverId, channelId, name: channel.name, ids, memberCount: count } : null;
 }
 
 type Preferences = { level?: "all" | "mentions" | "none"; push?: boolean };
@@ -72,8 +114,9 @@ export async function notifyChatMessage(messageId: string): Promise<void> {
     if (!message || message.conversationId || message.deletedForEveryone || message.systemInfo || message.callInfo) return;
     messageId = String(message._id);
     const sender = String(message.sender);
+    const mentions = new Set(message.mentions?.map(String));
     const [target, author] = await Promise.all([
-      audience(message),
+      audience(message, mentions),
       User.findById(sender).select("name blockedUsers").lean(),
     ]);
     if (!target || !author) return;
@@ -87,7 +130,6 @@ export async function notifyChatMessage(messageId: string): Promise<void> {
       .catch(() => undefined);
     if (claim === null) return;
 
-    const mentions = new Set(message.mentions?.map(String));
     const snippet = message.content?.slice(0, 140) ||
       (message.attachmentsV2?.length || message.attachments?.length ? "📎 Sent an attachment" : "New message");
     const senderName = author.name || "Someone";
@@ -118,7 +160,7 @@ export async function notifyChatMessage(messageId: string): Promise<void> {
         if (settings?.mutedServers?.some(id => String(id) === serverId)) return;
         const overrides = settings?.serverNotificationOverrides;
         const override = overrides instanceof Map ? overrides.get(serverId) : overrides?.[serverId];
-        const level = override?.level ?? global?.level ?? "all";
+        const level = effectiveServerLevel(override?.level, global?.level, target.memberCount);
         const push = override?.push ?? global?.push ?? true;
         const actionUrl = `/community/${serverId}/${channelId}?messageId=${messageId}`;
         if (!mentions.has(recipient)) {

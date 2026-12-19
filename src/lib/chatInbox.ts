@@ -13,10 +13,14 @@ export function groupActivity(io: Server | undefined, groupId: string, participa
   }
 }
 
-export function channelActivity(io: Server | undefined, server: unknown, channel: unknown, viewer?: string) {
+// The one server-wide event per new channel message: it is sent to every
+// online member, so it stays tiny. The full message goes only to the channel
+// room ("messageCreated"); a client viewing the channel that never got that
+// messageId refetches (join-race fallback).
+export function channelActivity(io: Server | undefined, server: unknown, channel: unknown, viewer?: string, messageId?: string) {
   if (!io || !server || !channel) return;
   const serverId = String(server);
-  io.to(viewer || serverId).emit(CHAT_ACTIVITY, { serverId, channelId: String(channel) });
+  io.to(viewer || serverId).emit(CHAT_ACTIVITY, { serverId, channelId: String(channel), ...(messageId ? { messageId } : {}) });
 }
 
 type Room = { groupId?: unknown; server?: unknown; channel?: unknown };

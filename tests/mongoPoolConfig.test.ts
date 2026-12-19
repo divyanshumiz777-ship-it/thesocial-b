@@ -14,4 +14,11 @@ describe("mongoMaxPoolSize", () => {
     expect(mongoMaxPoolSize("3")).toBe(10);
     expect(mongoMaxPoolSize("5000")).toBe(500);
   });
+
+  it("splits the default between cluster workers, but not an explicit size", () => {
+    expect(mongoMaxPoolSize(undefined, 4)).toBe(38);
+    expect(mongoMaxPoolSize("", 64)).toBe(10);
+    expect(mongoMaxPoolSize("100", 4)).toBe(100);
+    expect(mongoMaxPoolSize(undefined, 1)).toBe(150);
+  });
 });

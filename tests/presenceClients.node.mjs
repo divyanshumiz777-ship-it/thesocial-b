@@ -37,5 +37,20 @@ for (const root of ["frontend", "mobile/src"]) {
     manager.handlePresenceUpdate({ userId: "peer", online: false });
     assert.equal(manager.getOnlineUserIds().has("peer"), false);
     assert.equal(manager.getPresenceStatusMap().has("peer"), false);
+    let notified = 0;
+    manager.presenceListeners.add(() => notified++);
+    manager.handlePresenceBatch({ updates: [
+      { userId: "peer", online: true, status: "dnd" },
+      { userId: "other", online: true },
+      { userId: "gone", online: false },
+    ] });
+    assert.equal(notified, 1);
+    assert.equal(manager.getOnlineUserIds().has("peer"), true);
+    assert.equal(manager.getOnlineUserIds().has("other"), true);
+    assert.equal(manager.getPresenceStatusMap().get("peer").status, "dnd");
+    manager.handlePresenceBatch({ updates: [{ userId: "peer", online: false }] });
+    assert.equal(manager.getOnlineUserIds().has("peer"), false);
+    manager.handlePresenceBatch({});
+    assert.equal(notified, 2);
   });
 }

@@ -184,6 +184,7 @@ export const updateServerNotificationSettings = async (c: Context) => {
       "settings"
     );
     if (!user) return c.json({ error: "User not found" }, 404);
+    forgetServerNotificationChoice(serverId);
 
     // Personal-room broadcast so every OTHER open tab/device of this same
     // user picks the change up live — this used to have revalidateOnFocus
@@ -236,6 +237,7 @@ import { normalizeUsername, usernameError } from "../lib/usernameRules.ts";
 import { ensureUsername, suggestUsernames, isDuplicateUsernameError } from "../lib/username.ts";
 import { isPlaceholderEmail } from "../lib/phoneAccount.ts";
 import { linkPhone, unlinkPhone } from "./phoneAuthController.ts";
+import { forgetServerNotificationChoice } from "../lib/notifyChatMessage.ts";
 export { linkPhone, unlinkPhone };
 
 function computeCreatorLevel(followerCount: number): string {

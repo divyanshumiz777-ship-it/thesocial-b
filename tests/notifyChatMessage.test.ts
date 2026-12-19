@@ -4,13 +4,13 @@ import { Types } from "mongoose";
 const db = vi.hoisted(() => ({
   message: vi.fn(), group: vi.fn(), channel: vi.fn(), server: vi.fn(), members: vi.fn(),
   user: vi.fn(), users: vi.fn(), create: vi.fn(), claim: vi.fn(), web: vi.fn(), fcm: vi.fn(),
-  silent: vi.fn(), emit: vi.fn(),
+  silent: vi.fn(), emit: vi.fn(), count: vi.fn(),
 }));
 vi.mock("../src/models/Message.ts", () => ({ default: { findById: db.message } }));
 vi.mock("../src/models/Group.ts", () => ({ default: { findById: db.group } }));
 vi.mock("../src/models/Channel.ts", () => ({ default: { findOne: db.channel } }));
 vi.mock("../src/models/DiscordServer.ts", () => ({ default: { findById: db.server } }));
-vi.mock("../src/models/ServerMember.ts", () => ({ default: { find: db.members } }));
+vi.mock("../src/models/ServerMember.ts", () => ({ default: { find: db.members, countDocuments: db.count } }));
 vi.mock("../src/models/User.ts", () => ({ default: { findById: db.user, find: db.users } }));
 vi.mock("../src/models/Notification.ts", () => ({ default: { create: db.create } }));
 vi.mock("../src/lib/redis.ts", () => ({ default: { set: db.claim } }));
@@ -34,7 +34,8 @@ beforeEach(() => {
   db.claim.mockResolvedValue("OK");
   db.create.mockImplementation(async data => ({ _id: "note", toObject: () => ({ ...data }) }));
   db.user.mockImplementation(key => query({ _id: key, name: "Ada", blockedUsers: key === sender ? [f] : [] }));
-  db.users.mockImplementation(filter => query(filter._id.$in.map((_id: string) => ({ _id }))));
+  db.users.mockImplementation(filter => query(filter._id ? filter._id.$in.map((_id: string) => ({ _id })) : []));
+  db.count.mockResolvedValue(5);
   db.message.mockReturnValue(query({ ...message, server, channel, mentions: [a, a, outsider, sender] }));
   db.server.mockReturnValue(query({ owner: b }));
   db.channel.mockReturnValue(query({ name: "private" }));
@@ -129,4 +130,32 @@ it("skips deleted, system, DM, mismatched, banned and nonmember sends", async ()
   await notifyChatMessage(id);
   expect(db.claim).not.toHaveBeenCalled();
   expect(db.users).not.toHaveBeenCalled();
+});
+
+it("big servers notify only mentions and members who chose All messages, without loading the roster", async () => {
+  const big = String(new Types.ObjectId());
+  const bigUrl = `/community/${big}/${channel}?messageId=${id}`;
+  db.count.mockResolvedValue(5000);
+  db.message.mockReturnValue(query({ ...message, server: big, channel, mentions: [a] }));
+  db.members.mockReturnValue(query([sender, a, e].map(user => ({ user }))));
+  db.users.mockImplementation(filter => {
+    if (!filter._id) {
+      expect(filter).toEqual({ [`settings.serverNotificationOverrides.${big}.level`]: "all" });
+      return query([{ _id: e }]);
+    }
+    return query([
+      { _id: a },
+      { _id: e, settings: { serverNotificationOverrides: { [big]: { level: "all" } } } },
+    ]);
+  });
+  await notifyChatMessage(id);
+  // Only the sender, the mention and the "All messages" member are loaded; the
+  // owner (b) is not a candidate.
+  expect(db.members).toHaveBeenCalledWith({ server: big, user: { $in: [sender, a, e] } });
+  expect(db.users).toHaveBeenCalledWith(expect.objectContaining({ _id: { $in: [a, e] } }));
+  expect(db.emit.mock.calls.map(([user]) => user)).toEqual([a]);
+  // Sent in parallel, so in any order.
+  expect(db.web).toHaveBeenCalledTimes(2);
+  expect(db.web).toHaveBeenCalledWith(a, { ...generic, actionUrl: bigUrl, notificationId: "note" });
+  expect(db.web).toHaveBeenCalledWith(e, { ...generic, actionUrl: bigUrl });
 });

@@ -19,6 +19,7 @@ import {
   hasMarkdown,
 } from "../lib/markdown.ts";
 import { invalidateAfterMessage } from "../lib/cacheInvalidation.ts";
+import { openingPage } from "../lib/channelPageCache.ts";
 import { fireWebhooksForEvent } from "../lib/webhookEvents.ts";
 import {
   getFileType as getSharedFileType,
@@ -374,12 +375,11 @@ export const createMessage = async (c: Context) => {
     if (replyToDoc !== undefined) newMessage.set("replyTo", replyToDoc);
     const populatedMessage = newMessage;
 
+    // Full message to the channel room only. Everyone else in the server
+    // gets the small chat:activity below (badges + join-race fallback):
+    // broadcasting the whole message server-wide cost one large frame per
+    // online member per message and capped a 10k-member server's load test.
     io.to(channelId).emit("messageCreated", populatedMessage);
-    io.to(serverId.toString()).emit("server:new-message", {
-      serverId: serverId.toString(),
-      channelId: channelId.toString(),
-      message: populatedMessage,
-    });
 
     // Fire-and-forget — never awaited, must never add latency to sending a
     // message. A server admin's own configured webhook (Discord/Slack/
@@ -391,7 +391,7 @@ export const createMessage = async (c: Context) => {
       messageId: newMessage._id.toString(),
     }, io);
 
-    channelActivity(io, serverId, channelId);
+    channelActivity(io, serverId, channelId, undefined, String(newMessage._id));
     void notifyChatMessage(String(newMessage._id)).catch(() => console.error("Channel notification failed"));
 
     // Both of these are bookkeeping the sender's own response never reads, and
@@ -425,15 +425,17 @@ export const createMessage = async (c: Context) => {
   }
 };
 
-async function fetchPage(channel: string, skip: number, limit: number, viewerId?: string) {
+async function fetchPage(channel: string, skip: number, limit: number, viewerId?: string, since?: Date) {
   // Page on the channel/createdAt index before joining public sender fields.
   // Aggregation does not apply Mongoose's ObjectId casts.
   const rows = await Message.aggregate<{
+    _id: mongoose.Types.ObjectId; createdAt: Date;
     deletedFor?: mongoose.Types.ObjectId[]; replyTo?: unknown; sender?: { _id: mongoose.Types.ObjectId };
   }>([
     { $match: {
       channel: new mongoose.Types.ObjectId(channel),
       ...(viewerId ? { deletedFor: { $ne: new mongoose.Types.ObjectId(viewerId) } } : {}),
+      ...(since ? { createdAt: { $gte: since } } : {}),
     } },
     { $sort: { createdAt: -1 } },
     { $skip: skip },
@@ -462,7 +464,8 @@ async function historyPage(channel: string, viewerId: string, skip: number, limi
   const key = channel + ":" + limit;
   let pending = openingPages.get(key);
   if (!pending) {
-    pending = fetchPage(channel, 0, limit).finally(() => openingPages.delete(key));
+    pending = openingPage(channel, limit, (since) => fetchPage(channel, 0, limit, undefined, since))
+      .finally(() => openingPages.delete(key));
     openingPages.set(key, pending);
   }
   const page = await pending;
@@ -479,7 +482,7 @@ export const getMessagesByChannelId = async (c: Context) => {
   const viewer = c.get("user");
 
   const page = Math.max(1, parseInt(c.req.query("page") || "1") || 1);
-  const limit = Math.min(100, Math.max(1, parseInt(c.req.query("limit") || "50") || 50));
+  const limit = Math.min(100, Math.max(1, parseInt(c.req.query("limit") || "30") || 30));
   const skip = (page - 1) * limit;
   if (!channelId) {
     return c.json({ error: "Channel ID is required" }, 400);

@@ -8,6 +8,7 @@ import { fetchIceServers } from "../../controllers/webrtcController.ts";
 import { PLATFORM_EVENTS as E } from "../../constants/platformEvents.ts";
 import { type PlatformUser, userIsAdult } from "../../middleware/platformGuards.ts";
 import { batchById } from "./lookup.ts";
+import { invalidateViewerRoute, VIEWER_ROUTES } from "../cacheInvalidation.ts";
 import { normalizeInterests } from "../../controllers/collegeController.ts";
 import { getWaiting, dequeue, enqueue, findAndClaimPartner, matchRetryDelay, refreshWaiting, type WaitingEntry } from "./matchmaking.ts";
 import {
@@ -544,6 +545,7 @@ export function registerOpenChatHandlers(io: Server, socket: Socket, userId: str
           contentId: new mongoose.Types.ObjectId(mine.id),
         });
         await User.updateOne({ _id: userId }, { $addToSet: { blockedUsers: new mongoose.Types.ObjectId(partnerId) } });
+        await invalidateViewerRoute(userId, VIEWER_ROUTES.blockedUsers);
         // Distinct reporters only count once each toward the cooldown.
         const fresh = await redis.set(`open:reportedby:${partnerId}:${userId}`, "1", "EX", 24 * 3600, "NX");
         if (fresh === "OK") {

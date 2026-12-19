@@ -210,11 +210,6 @@ export const forwardMessage = async (c: Context) => {
 
             if (io) {
               io.to(target.channelId).emit("messageCreated", populated);
-              io.to(target.serverId).emit("server:new-message", {
-                serverId: target.serverId,
-                channelId: target.channelId,
-                message: populated,
-              });
             }
             void fireWebhooksForEvent(target.serverId, "message_created", {
               channelId: target.channelId,
@@ -228,7 +223,7 @@ export const forwardMessage = async (c: Context) => {
               content: source.content,
               messageId: newMessage._id.toString(),
             }, io);
-            channelActivity(io, target.serverId, target.channelId);
+            channelActivity(io, target.serverId, target.channelId, undefined, String(newMessage._id));
             void notifyChatMessage(String(newMessage._id)).catch(() => console.error("Channel notification failed"));
             await invalidateAfterMessage(target.channelId, target.serverId);
 

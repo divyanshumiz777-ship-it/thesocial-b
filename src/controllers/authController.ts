@@ -24,6 +24,7 @@ import {
 } from "../lib/validators.ts";
 import { ensureUsername, saveNewUser } from "../lib/username.ts";
 import { isPlaceholderEmail } from "../lib/phoneAccount.ts";
+import { isClusterWorker } from "../lib/clusterMode.ts";
 
 export const registerUser = async (
   c: Context<
@@ -110,7 +111,7 @@ const TWO_FACTOR_MAX_FAILURES = 5;
 const TWO_FACTOR_LOCK_MS = 15 * 60 * 1000;
 const twoFactorFailures = new Map<string, { count: number; firstAt: number }>();
 
-function twoFactorLocked(userId: string): boolean {
+function twoFactorLockedLocally(userId: string): boolean {
   const entry = twoFactorFailures.get(userId);
   if (!entry) return false;
   if (Date.now() - entry.firstAt > TWO_FACTOR_LOCK_MS) {
@@ -120,7 +121,7 @@ function twoFactorLocked(userId: string): boolean {
   return entry.count >= TWO_FACTOR_MAX_FAILURES;
 }
 
-function recordTwoFactorResult(userId: string, ok: boolean): void {
+function recordTwoFactorResultLocally(userId: string, ok: boolean): void {
   if (ok) {
     twoFactorFailures.delete(userId);
     return;
@@ -130,6 +131,41 @@ function recordTwoFactorResult(userId: string, ok: boolean): void {
     twoFactorFailures.set(userId, { count: 1, firstAt: Date.now() });
   } else {
     entry.count += 1;
+  }
+}
+
+// With several worker processes (BACKEND_WORKERS > 1) the count lives in
+// Redis: kept per process, each worker would allow its own 5 guesses. A
+// Redis failure falls back to this process's count.
+const twoFactorKey = (userId: string) => `2fa:fail:${userId}`;
+const sharedRedis = async () => (await import("../lib/redis.ts")).default;
+
+async function twoFactorLocked(userId: string): Promise<boolean> {
+  if (!isClusterWorker) return twoFactorLockedLocally(userId);
+  try {
+    const redis = await sharedRedis();
+    return Number(await redis.get(twoFactorKey(userId))) >= TWO_FACTOR_MAX_FAILURES;
+  } catch {
+    return twoFactorLockedLocally(userId);
+  }
+}
+
+async function recordTwoFactorResult(userId: string, ok: boolean): Promise<void> {
+  if (!isClusterWorker) return recordTwoFactorResultLocally(userId, ok);
+  try {
+    const redis = await sharedRedis();
+    const key = twoFactorKey(userId);
+    if (ok) {
+      await redis.del(key);
+      return;
+    }
+    // The window starts at the first failure, as in the local version. A
+    // key left without an expiry (crash between the two calls) gets one on
+    // the next failure.
+    const results = await redis.multi().incr(key).pttl(key).exec();
+    if (results?.[1]?.[1] === -1) await redis.pexpire(key, TWO_FACTOR_LOCK_MS);
+  } catch {
+    recordTwoFactorResultLocally(userId, ok);
   }
 }
 
@@ -155,7 +191,7 @@ async function checkSecondFactor(
     ? await verifyTotpCode(user.twoFactorSecret, code)
     : false;
   if (totpOk) {
-    recordTwoFactorResult(userId, true);
+    await recordTwoFactorResult(userId, true);
     return true;
   }
 
@@ -164,12 +200,12 @@ async function checkSecondFactor(
     code,
   );
   if (remainingBackupCodes === null) {
-    recordTwoFactorResult(userId, false);
+    await recordTwoFactorResult(userId, false);
     return false;
   }
   user.twoFactorBackupCodes = remainingBackupCodes;
   await user.save();
-  recordTwoFactorResult(userId, true);
+  await recordTwoFactorResult(userId, true);
   return true;
 }
 
@@ -325,7 +361,7 @@ export const completeTwoFactorLogin = async (
 
     const blocked = accountStatusBlock(c, user);
     if (blocked) return blocked;
-    if (twoFactorLocked(String(user._id))) return twoFactorLockedResponse(c);
+    if (await twoFactorLocked(String(user._id))) return twoFactorLockedResponse(c);
 
     if (!(await checkSecondFactor(user, body.twoFactorCode))) {
       return c.json({ message: "Invalid two-factor code" }, 401);
@@ -450,7 +486,7 @@ export const loginUser = async (
         return c.json({ requiresTwoFactor: true }, 200);
       }
 
-      if (twoFactorLocked(String(user._id))) return twoFactorLockedResponse(c);
+      if (await twoFactorLocked(String(user._id))) return twoFactorLockedResponse(c);
       if (!(await checkSecondFactor(user, body.twoFactorCode))) {
         return c.json({ message: "Invalid two-factor code" }, 401);
       }

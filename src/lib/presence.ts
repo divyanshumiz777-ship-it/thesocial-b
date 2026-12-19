@@ -1,4 +1,27 @@
 export type PresenceStatus = "online" | "idle" | "dnd";
+export type PresenceEvent = { userId: string; online: boolean; status?: PresenceStatus; ts: number };
+
+/**
+ * Presence goes to every connected socket, so sending each connect/disconnect
+ * on its own costs one frame per online user per change: it grows with the
+ * square of the users online and was the biggest cost left in the load test.
+ * Changes are collected for `ms` and sent as one "presence:batch"; the latest
+ * state per user wins, which is all clients keep anyway.
+ */
+export function batchPresence(emit: (updates: PresenceEvent[]) => void, ms = 1000) {
+  const pending = new Map<string, PresenceEvent>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return (event: PresenceEvent) => {
+    pending.set(event.userId, event);
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      const updates = [...pending.values()];
+      pending.clear();
+      emit(updates);
+    }, ms);
+  };
+}
 type Entry = {
   sockets: Map<string, PresenceStatus>;
   status: PresenceStatus;

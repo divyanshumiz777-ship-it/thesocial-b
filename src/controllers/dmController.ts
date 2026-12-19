@@ -17,6 +17,8 @@ import { Server } from "socket.io";
 import {
   invalidateAfterDM,
   invalidateAfterFollowChange,
+  invalidateViewerRoute,
+  VIEWER_ROUTES,
 } from "../lib/cacheInvalidation.ts";
 import { formatSingleConversationForUser } from "../lib/dmFormatting.ts";
 import { isMemberDmBlocked } from "../lib/serverPrivacy.ts";
@@ -1178,6 +1180,7 @@ export const blockUser = async (c: Context) => {
 
     user.blockedUsers.push(mongoose.Types.ObjectId.createFromHexString(userId));
     await user.save();
+    await invalidateViewerRoute(currentUser.id, VIEWER_ROUTES.blockedUsers);
 
     // What happens to the conversation is the blocker's choice.
     // keep = leave it visible · hide = hide for blocker · delete = remove for blocker.
@@ -1304,6 +1307,7 @@ export const unblockUser = async (c: Context) => {
       (u) => u.toString() !== userId.toString()
     );
     await user.save();
+    await invalidateViewerRoute(currentUser.id, VIEWER_ROUTES.blockedUsers);
 
     const conversations = await Conversation.find({
       participants: { $all: [currentUser.id, userId] },

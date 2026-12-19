@@ -1,4 +1,19 @@
-import { createPresence, type PresenceStatus } from "./lib/presence.ts";
+import { batchPresence, createPresence, type PresenceStatus } from "./lib/presence.ts";
+import { createRoomCountBatcher, createTypingThrottle } from "./lib/socketThrottle.ts";
+import {
+  isClusterWorker,
+  processId,
+  requestedWorkers,
+  runsBackgroundJobs,
+  workerIndex,
+  workerPipePath,
+} from "./lib/clusterMode.ts";
+import { installStickyRouting } from "./lib/clusterSticky.ts";
+import { createClusterPresence } from "./lib/clusterPresence.ts";
+import { createClusterRoomSizes, routeRoomCounts } from "./lib/clusterRooms.ts";
+import { createVoiceConsentStore } from "./lib/voiceConsentStore.ts";
+import { markAccountStatus, setAccountStatusBroadcast } from "./lib/accountStatus.ts";
+import sharedRedis from "./lib/redis.ts";
 import "dotenv/config";
 import { registerVoiceHandlers } from "./lib/voiceHandlers.ts";
 import SupportTicket from "./models/SupportTicket.ts";
@@ -134,6 +149,13 @@ async function startServer() {
       process.exit(1);
     }
 
+    // Several worker processes share presence, room counts and broadcasts
+    // through Redis (see lib/clusterMode.ts); without it they can't.
+    if (isClusterWorker && !process.env.REDIS_URL) {
+      console.error("FATAL: BACKEND_WORKERS > 1 needs REDIS_URL.");
+      process.exit(1);
+    }
+
     await connectDB();
     console.log("✅ Database connected");
 
@@ -213,13 +235,38 @@ async function startServer() {
 
     setIoInstance(io);
 
+    // ── Multi-process mode (BACKEND_WORKERS > 1) ────────────────────────────
+    // Polling sessions stay on the worker that issued them, and room sizes
+    // are summed over every worker. Both are null/off on a single process.
+    if (isClusterWorker) {
+      await installStickyRouting(httpServerInstance as any, io, {
+        index: workerIndex,
+        pipePath: (index) => workerPipePath(index),
+      });
+      // A deactivated (or reactivated) account must take effect on every
+      // worker's session cache, not just the one that handled the request.
+      const ACCOUNT_STATUS_EVENT = "thesocial:account-status";
+      setAccountStatusBroadcast((userId, status) => io.serverSideEmit(ACCOUNT_STATUS_EVENT, userId, status));
+      io.on(ACCOUNT_STATUS_EVENT, (userId: unknown, status: unknown) => {
+        if (typeof userId === "string" && typeof status === "string") {
+          markAccountStatus(userId, status as Parameters<typeof markAccountStatus>[1]);
+        }
+      });
+      console.log(`✅ Cluster worker ${workerIndex} (pid ${process.pid}) ready`);
+    }
+    const roomSizes = isClusterWorker ? createClusterRoomSizes(io) : null;
+    const voiceConsentStore = isClusterWorker ? createVoiceConsentStore(sharedRedis) : null;
+
     // Settle DM/group calls whose in-memory ring/grace timers died with a
     // previous process (deploy, crash) — otherwise they read as "busy" /
     // "call in progress" forever. See each service's reaper comment.
-    startDMCallReaper(io);
-    startGroupCallReaper(io);
-    // Crush Match reveal sweep (lib/crush/crushReveal.ts) — idempotent.
-    startCrushRevealScheduler(() => io);
+    // With several workers, only worker 0 runs these (lib/clusterMode.ts).
+    if (runsBackgroundJobs) {
+      startDMCallReaper(io);
+      startGroupCallReaper(io);
+      // Crush Match reveal sweep (lib/crush/crushReveal.ts) — idempotent.
+      startCrushRevealScheduler(() => io);
+    }
 
     // ── Socket.IO authentication middleware ───────────────────────────────────
     // Rejections are now logged server-side (they previously were not) —
@@ -266,15 +313,47 @@ async function startServer() {
     // ── Shared state ─────────────────────────────────────────────────────────
 
     const debugSockets = process.env.DEBUG_SOCKETS === "true";
-    const { onlineUsers, updatePresence, snapshot } = createPresence(
-      (payload) => io.emit("presence:update", payload),
-      async (userId, lastSeen) => {
-        await User.updateOne(
-          { _id: userId },
-          { $max: { lastSeen, lastDisconnectedAt: lastSeen } },
-        );
-      },
-    );
+    const persistLastSeen = async (userId: string, lastSeen: Date) => {
+      await User.updateOne(
+        { _id: userId },
+        { $max: { lastSeen, lastDisconnectedAt: lastSeen } },
+      );
+    };
+    // One process: presence lives in this process (lib/presence.ts). Several
+    // workers: each still tracks its own sockets the same way, and the
+    // cluster-wide state is in Redis (lib/clusterPresence.ts); every worker
+    // then batches the cluster's changes for its OWN sockets only, so each
+    // client still gets one presence:batch per second.
+    let presence: {
+      updatePresence: ReturnType<typeof createPresence>["updatePresence"];
+      snapshot: ReturnType<typeof createPresence>["snapshot"];
+      onlineCount: () => number;
+    };
+    if (isClusterWorker) {
+      const subscriber = new Redis(process.env.REDIS_URL as string);
+      subscriber.on("error", (err) => console.error("Presence subscriber error:", err.message));
+      const clusterPresence = createClusterPresence({
+        redis: sharedRedis,
+        subscriber,
+        processId,
+        persist: persistLastSeen,
+        onChange: batchPresence((updates) => io.local.emit("presence:batch", { updates })),
+        sweep: runsBackgroundJobs,
+      });
+      // Don't hold startup hostage to Redis; the map fills in once it's up.
+      await Promise.race([
+        clusterPresence.ready,
+        new Promise((resolve) => setTimeout(resolve, 5_000).unref()),
+      ]).catch((err) => console.error("Presence cluster sync failed:", err));
+      presence = clusterPresence;
+    } else {
+      const { onlineUsers, updatePresence, snapshot } = createPresence(
+        batchPresence((updates) => io.emit("presence:batch", { updates })),
+        persistLastSeen,
+      );
+      presence = { updatePresence, snapshot, onlineCount: () => onlineUsers.size };
+    }
+    const { updatePresence, snapshot } = presence;
 
     /** sessionId → set of userIds who have explicitly told the server they
      * consent to transcription for that voice session. In-memory, matching
@@ -296,16 +375,29 @@ async function startServer() {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    const emitRoomCounts = (roomId: string) => {
-      const count = io.sockets.adapter.rooms.get(roomId)?.size ?? 0;
-      io.to(roomId).emit("server:member-count", { serverId: roomId, count });
-      io.to(roomId).emit("channel:member-count", { channelId: roomId, count });
+    // Both throttles: see lib/socketThrottle.ts.
+    const countRooms = createRoomCountBatcher(
+      roomSizes ? roomSizes.size : (roomId) => io.sockets.adapter.rooms.get(roomId)?.size ?? 0,
+      (roomId, event, payload) => io.to(roomId).emit(event, payload),
+    );
+    // Several workers: one worker per room counts and sends (clusterRooms.ts).
+    const emitRoomCounts = isClusterWorker
+      ? routeRoomCounts(io, { index: workerIndex, workers: requestedWorkers(), batcher: countRooms })
+      : countRooms;
+    const typingThrottle = createTypingThrottle();
+    const shouldBroadcastTyping = typingThrottle.shouldBroadcast;
+    const endTyping = (key: string) => {
+      clearTimeout(typingTimeouts.get(key));
+      typingTimeouts.delete(key);
+      return typingThrottle.end(key);
     };
 
     // Multi-tab guard for the disconnect sweep below: ONE socket dropping does
     // not mean the USER left the call — they may have the same voice channel
     // open in another tab or on another device. Same local-adapter caveat as
-    // endVoiceSessionIfEmpty's room-size check.
+    // endVoiceSessionIfEmpty's room-size check. Local on purpose even with
+    // several workers: a "no" only schedules the grace callback, which
+    // re-checks the whole cluster (userIdsInRoom) before anyone is told.
     const userHasSocketInRoom = (userId: string, roomId: string): boolean => {
       const room = io.sockets.adapter.rooms.get(roomId);
       if (!room) return false;
@@ -410,7 +502,10 @@ async function startServer() {
       userId: string,
     ): Promise<string | null> => {
       try {
-        const roomSize = io.sockets.adapter.rooms.get(channelId)?.size ?? 0;
+        // Several workers: the other participants may be on other workers.
+        const roomSize = roomSizes
+          ? await roomSizes.size(channelId)
+          : io.sockets.adapter.rooms.get(channelId)?.size ?? 0;
         if (roomSize <= 1) {
           const existing = await VoiceSession.findOne({
             channel: channelId,
@@ -464,6 +559,13 @@ async function startServer() {
       try {
         const roomSize = io.sockets.adapter.rooms.get(channelId)?.size ?? 0;
         if (roomSize > 0) return;
+        if (roomSizes) {
+          // Empty here, but other workers may still have participants. Most
+          // rooms a disconnect sweeps have no voice session at all; check
+          // that first so they cost no cross-worker request.
+          if (!(await VoiceSession.exists({ channel: channelId, status: "active" }))) return;
+          if ((await roomSizes.size(channelId)) > 0) return;
+        }
         const session = await VoiceSession.findOneAndUpdate(
           { channel: channelId, status: "active" },
           { status: "ended", endedAt: new Date() },
@@ -472,6 +574,7 @@ async function startServer() {
         if (session) {
           voiceConsent.delete(session._id.toString());
           voiceSessionChannels.delete(session._id.toString());
+          void voiceConsentStore?.clear(session._id.toString()).catch(() => {});
           io.to(channelId).emit("voice:session-ended", {
             channelId,
             sessionId: session._id.toString(),
@@ -631,9 +734,11 @@ async function startServer() {
           getConnectedSocketCount(io),
         ]);
 
-        io.to("admin-live").emit("admin:live-stats", {
+        // Several workers: each serves the dashboards connected to it (the
+        // room check above is local), with cluster-wide numbers.
+        (isClusterWorker ? io.local : io).to("admin-live").emit("admin:live-stats", {
           ...queueSample,
-          onlineUsers: onlineUsers.size,
+          onlineUsers: presence.onlineCount(),
           activeVoiceSessions,
           messagesLast5Min,
           newUsersToday,
@@ -796,7 +901,7 @@ async function startServer() {
           socket.join(roomId);
           joinedRooms.add(roomId);
           io.to(roomId).emit("user-connected", connectedUserId, Date.now());
-          emitRoomCounts(roomId);
+          emitRoomCounts(roomId, "server");
         } catch (err) {
           console.error("join-server error:", err);
         }
@@ -816,7 +921,7 @@ async function startServer() {
           }
           socket.join(channelId);
           joinedRooms.add(channelId);
-          emitRoomCounts(channelId);
+          emitRoomCounts(channelId, "channel");
         } catch (err) {
           console.error("join-channel error:", err);
         }
@@ -918,11 +1023,10 @@ async function startServer() {
           typingTimeouts.set(
             key,
             setTimeout(() => {
-              socket.to(channelId).emit("stop-typing", userId);
-              typingTimeouts.delete(key);
+              if (endTyping(key)) socket.to(channelId).emit("stop-typing", userId);
             }, 3000),
           );
-          socket.to(channelId).emit("typing", userId); // FIX: to() not io.to()
+          if (shouldBroadcastTyping(key)) socket.to(channelId).emit("typing", userId); // FIX: to() not io.to()
         } catch {
           /* non-fatal */
         }
@@ -953,10 +1057,10 @@ async function startServer() {
             typingTimeouts.set(
               key,
               setTimeout(() => {
-                socket.to(roomId).emit("typing:stop", userId); // FIX: to() not io.to()
-                typingTimeouts.delete(key);
+                if (endTyping(key)) socket.to(roomId).emit("typing:stop", userId); // FIX: to() not io.to()
               }, 3000),
             );
+            if (!shouldBroadcastTyping(key)) return;
             // FIX: socket.to() excludes sender, preventing echo
             // roomId lets clients ignore typing from a room they're still
             // joined to but not looking at — rooms are kept after a chat is
@@ -980,9 +1084,7 @@ async function startServer() {
           if (!roomId || !socket.rooms.has(roomId)) return;
           const userId = connectedUserId;
           const key = `${roomId}-${userId}`;
-          clearTimeout(typingTimeouts.get(key));
-          typingTimeouts.delete(key);
-          socket.to(roomId).emit("typing:stop", userId); // FIX: to() not io.to()
+          if (endTyping(key)) socket.to(roomId).emit("typing:stop", userId); // FIX: to() not io.to()
         } catch {
           /* non-fatal */
         }
@@ -1119,6 +1221,10 @@ async function startServer() {
           if (!session || session.status !== "active") return;
           const channelId = session.channel.toString();
           if (!voiceRooms.has(channelId) || !socket.rooms.has(channelId)) return;
+          if (voiceConsentStore) {
+            await voiceConsentStore.grant(sessionId, channelId, connectedUserId);
+            return;
+          }
           voiceSessionChannels.set(sessionId, channelId);
           if (!voiceConsent.has(sessionId)) voiceConsent.set(sessionId, new Set());
           voiceConsent.get(sessionId)!.add(connectedUserId);
@@ -1132,6 +1238,12 @@ async function startServer() {
       socket.on("voice:consent-revoke", (data?: { sessionId?: string } | null) => {
         const sessionId = data?.sessionId;
         if (typeof sessionId !== "string" || !sessionId) return;
+        if (voiceConsentStore) {
+          void voiceConsentStore.revoke(sessionId, connectedUserId).catch((err) =>
+            console.error("voice:consent-revoke error:", err),
+          );
+          return;
+        }
         voiceConsent.get(sessionId)?.delete(connectedUserId);
       });
 
@@ -1143,6 +1255,13 @@ async function startServer() {
         !!voiceConsent.get(sessionId)?.has(connectedUserId) &&
         voiceSessionChannels.get(sessionId) === channelId &&
         voiceRooms.has(channelId) && socket.rooms.has(channelId);
+      /** mayCaption with several workers: the consent is in Redis. */
+      const mayCaptionShared = async (sessionId: string, channelId: string): Promise<boolean> =>
+        !!sessionId &&
+        !!channelId &&
+        voiceRooms.has(channelId) &&
+        socket.rooms.has(channelId) &&
+        (await voiceConsentStore!.allows(sessionId, channelId, connectedUserId));
 
       socket.on(
         "voice:caption",
@@ -1161,7 +1280,7 @@ async function startServer() {
             // and persistence. A non-consenting participant's own words never
             // leave their device via this path, regardless of what a
             // (possibly modified) client sends.
-            if (!mayCaption(sessionId, channelId)) return;
+            if (!(voiceConsentStore ? await mayCaptionShared(sessionId, channelId) : mayCaption(sessionId, channelId))) return;
 
             const payload = { channelId, sessionId, speakerId: connectedUserId, text, isFinal };
             socket.to(channelId).emit("voice:caption", payload);
@@ -1209,7 +1328,7 @@ async function startServer() {
             // Same consent gate as voice:caption — a non-consenting
             // participant's audio never leaves the drop-here point below,
             // regardless of what a modified client might send.
-            if (!mayCaption(sessionId, channelId)) {
+            if (!(voiceConsentStore ? await mayCaptionShared(sessionId, channelId) : mayCaption(sessionId, channelId))) {
               ok = true; // not an error condition, just not opted in
               return;
             }
@@ -1407,6 +1526,7 @@ async function startServer() {
                 typingTimeouts.delete(key);
               }
             }
+            typingThrottle.forgetUser(connectedUserId);
           }
 
           // Update room counts for every room this socket was in
@@ -1473,6 +1593,13 @@ async function startServer() {
     };
     process.on("SIGTERM", shutdown);
     process.on("SIGINT", shutdown);
+    // A cluster worker is told to stop by its primary over IPC (a signal to a
+    // child process on Windows is a hard kill). See lib/clusterPrimary.ts.
+    if (isClusterWorker) {
+      process.on("message", (message: { type?: string } | null) => {
+        if (message?.type === "thesocial:shutdown") void shutdown();
+      });
+    }
 
     console.log(`🚀 Hono/Socket.IO running on http://localhost:${PORT}`);
   } catch (error) {

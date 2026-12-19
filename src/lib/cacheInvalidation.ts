@@ -1,5 +1,6 @@
 import { cache } from "./redis.ts";
 import { canMatchCachedKey } from "./cachePolicy.ts";
+import { responseCacheKey } from "./cacheKeys.ts";
 import { invalidateMemberCount } from "./memberCounts.ts";
 
 export class CacheInvalidator {
@@ -94,6 +95,22 @@ async function sumDeleted(patterns: string[]): Promise<number> {
   if (live.length === 0) return 0;
   const counts = await Promise.all(live.map((p) => cache.delPattern(p)));
   return counts.reduce((sum, n) => sum + n, 0);
+}
+
+/** Cached per-viewer routes that are deleted by exact key, not by pattern. */
+export const VIEWER_ROUTES = {
+  blockedUsers: "/api/v1/dm/blocked-users",
+  nicknames: "/api/v1/friends/nicknames",
+  catchMeUpEligibility: "/api/v1/digest/catch-me-up/eligibility",
+} as const;
+
+/**
+ * Deletes one viewer's cached copy of a route requested without a query
+ * string. One DEL, no SCAN. Awaited by the write that changed the route's
+ * data, so the viewer's next read can't be served the old copy.
+ */
+export async function invalidateViewerRoute(userId: string, path: string) {
+  return cache.del(responseCacheKey(userId, path));
 }
 
 // ── Convenience helpers (called from controllers after mutations) ─────────────

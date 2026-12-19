@@ -6,7 +6,7 @@ vi.mock("../src/config/socket.ts", () => ({ getIoInstance: () => undefined }));
 import { Hono } from "hono";
 import Channel from "../src/models/Channel.ts";
 import Message from "../src/models/Message.ts";
-import { getMessagesByChannelId } from "../src/controllers/messageController.ts";
+import { createMessage, getMessagesByChannelId } from "../src/controllers/messageController.ts";
 import { markMessagesAsRead } from "../src/controllers/featureController.ts";
 import { authMiddleware } from "../src/middleware/authMiddleware.ts";
 import { sign } from "hono/jwt";
@@ -136,6 +136,30 @@ live("group previews and unseen totals are scoped to each participant and follow
   expect(emit).toHaveBeenCalledWith(users[1].id, CHAT_ACTIVITY, { groupId: group.id });
   expect((await row(users[1])).unreadCount).toBe(0);
   expect((await row(users[2])).unreadCount).toBe(4);
+});
+
+live("a new channel message goes in full to the channel room only, and as a small chat:activity to the server", async () => {
+  const channel = await Channel.create({
+    name: "fanout", type: "Text", category: new mongoose.Types.ObjectId(), server: privateServerId,
+  });
+  const emit = vi.fn();
+  const io = { to: (room: string) => ({ emit: (event: string, payload: unknown) => emit(room, event, payload) }) };
+  const router = new Hono();
+  router.post("/send/:channelId", authMiddleware, async (c, next) => { c.set("io", io); await next(); }, createMessage);
+  const res = await router.request("/send/" + channel.id, {
+    method: "POST", headers: { Authorization: "Bearer " + users[1].token, "Content-Type": "application/json" },
+    body: JSON.stringify({ content: "hello fanout", serverId: privateServerId }),
+  });
+  expect(res.status).toBe(201);
+  const messageId = String((await Message.findOne({ channel: channel.id }).lean())?._id);
+  // The full message only reaches people in the channel room.
+  const created = emit.mock.calls.filter(([, event]) => event === "messageCreated");
+  expect(created).toHaveLength(1);
+  expect(created[0][0]).toBe(channel.id);
+  // The server room gets one small event: no message body, no server:new-message.
+  const toServer = emit.mock.calls.filter(([room]) => room === privateServerId);
+  expect(toServer).toEqual([[privateServerId, CHAT_ACTIVITY, { serverId: privateServerId, channelId: channel.id, messageId }]]);
+  expect(emit.mock.calls.some(([, event]) => event === "server:new-message")).toBe(false);
 });
 
 live("channel reads reach the sender once and survive reopening without exposing readers to others", async () => {

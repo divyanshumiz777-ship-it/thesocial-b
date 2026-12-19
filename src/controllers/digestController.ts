@@ -6,6 +6,7 @@ import Message from "../models/Message.ts";
 import ChannelReadStatus from "../models/ChannelReadStatus.ts";
 import ConversationReadStatus from "../models/ConversationReadStatus.ts";
 import { forwardCatchMeUpDigest, isChatServiceEnabled } from "../lib/chatServiceClient.ts";
+import { invalidateViewerRoute, VIEWER_ROUTES } from "../lib/cacheInvalidation.ts";
 
 const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -57,7 +58,10 @@ async function hasNewContentSince(userId: string, since: Date): Promise<boolean>
 // being new content since their last-seen digest window.
 export const getCatchMeUpEligibility = async (c: Context) => {
   try {
-    c.header("Cache-Control", "private, no-store");
+    // no-cache, not no-store: browsers still re-check every time, but the
+    // server's per-viewer Redis cache may keep the answer for 30 s (it asks
+    // about hours of absence). ackCatchMeUpDigest deletes that copy.
+    c.header("Cache-Control", "private, no-cache");
     const me = c.get("user");
     const userDoc = await User.findById(me.id).select("lastDisconnectedAt catchMeUpSeenAt createdAt");
     if (!userDoc) return c.json({ error: "User not found" }, 404);
@@ -174,6 +178,7 @@ export const ackCatchMeUpDigest = async (c: Context) => {
     }
     const updated = await User.updateOne({ _id: me.id }, { $max: { catchMeUpSeenAt: through } });
     if (!updated.matchedCount) return c.json({ error: "User not found" }, 404);
+    await invalidateViewerRoute(me.id, VIEWER_ROUTES.catchMeUpEligibility);
 
     return c.json({ success: true });
   } catch {

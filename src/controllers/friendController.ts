@@ -18,6 +18,7 @@ import {
 import { isFriendRequestBlocked } from "../lib/serverPrivacy.ts";
 import { ACTIVE_ACCOUNT_FILTER, isInactiveAccount, inactiveAccountResponse } from "../lib/accountStatus.ts";
 import { escapeRegex } from "../lib/safeRegex.ts";
+import { invalidateViewerRoute, VIEWER_ROUTES } from "../lib/cacheInvalidation.ts";
 
 export const sendFriendRequest = async (c: Context) => {
   try {
@@ -805,6 +806,7 @@ export const setNickname = async (c: Context) => {
       { nickname },
       { upsert: true, new: true }
     );
+    await invalidateViewerRoute(user.id, VIEWER_ROUTES.nicknames);
 
     // Only the owner's own other tabs/devices should see this — a nickname
     // is a private, viewer-only label, never visible to the friend it's
@@ -826,6 +828,7 @@ export const removeNickname = async (c: Context) => {
     if (!friendId || !mongoose.Types.ObjectId.isValid(friendId))
       return c.json({ error: "Invalid friend ID" }, 400);
     await FriendNickname.deleteOne({ owner: user.id, friend: friendId });
+    await invalidateViewerRoute(user.id, VIEWER_ROUTES.nicknames);
 
     const io = getIoInstance();
     io.to(user.id).emit("friend:nickname-updated", { friendId, nickname: null });

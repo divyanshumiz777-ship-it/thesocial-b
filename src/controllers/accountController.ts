@@ -19,7 +19,7 @@ import { UserReelPreference } from "../models/UserReelPreference.ts";
 import { verifyTotpCode, verifyAndConsumeBackupCode } from "../lib/twoFactor.ts";
 import {
   DELETED_USER_NAME,
-  markAccountStatus,
+  changeAccountStatus,
   hideReelsForDeactivation,
   restoreReelsHiddenByDeactivation,
 } from "../lib/accountStatus.ts";
@@ -129,7 +129,7 @@ function removeFromAssistantIndex(userId: string) {
 
 /** Ends every live session: sockets now, HTTP on the next request. */
 function signOutEverywhere(c: Context, userId: string, status: "deactivated" | "deleted") {
-  markAccountStatus(userId, status);
+  changeAccountStatus(userId, status);
   const io = c.get("io" as never) as Server | undefined;
   io?.to(userId).emit("account:status", { status });
   io?.in(userId).disconnectSockets(true);

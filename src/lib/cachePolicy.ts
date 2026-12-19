@@ -42,7 +42,6 @@ export const CACHE_SKIP_PATH_PREFIXES: readonly string[] = [
   "/api/v1/user/conversations", // always needs fresh
   "/api/v1/dm/hidden-conversations", // must reflect hide/unhide immediately;
   // cache runs before authMiddleware → anonymous key shared across users
-  "/api/v1/dm/blocked-users", // same: per-user list, must reflect block/unblock now
   "/api/v1/dm/theme/", // must reflect a just-set theme immediately on the
   // next open — invalidated on write too, but this is the same "socket
   // already provides liveness for THIS session" class of route as get-dm
@@ -120,7 +119,18 @@ export const CACHE_SKIP_URL_SUBSTRINGS: readonly string[] = [
   "/unread-counts", // Per-viewer receipts change independently of server metadata.
 ];
 
+// ── Exact paths cached even though a skip prefix above covers them ──────────
+//
+// Each is per-viewer (the key carries the verified user id), rarely changes,
+// and every write that changes it deletes its exact key (cacheInvalidation.ts
+// invalidateViewerRoute), so a cached copy is never stale after a change the
+// viewer made. Requested on every dashboard open; TTLs in cacheMiddleware.ts.
+export const CACHE_ALLOWED_PATHS: readonly string[] = [
+  "/api/v1/friends/nicknames", // set/remove nickname (friendController.ts)
+];
+
 export function isCacheSkippedPath(pathname: string): boolean {
+  if (CACHE_ALLOWED_PATHS.includes(pathname)) return false;
   return CACHE_SKIP_PATH_PREFIXES.some((p) => pathname.startsWith(p));
 }
 

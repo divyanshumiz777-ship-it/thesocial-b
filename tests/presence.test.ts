@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createPresence } from "../src/lib/presence.ts";
+import { batchPresence, createPresence } from "../src/lib/presence.ts";
 
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
@@ -61,4 +61,21 @@ it("suppresses late offline when reconnecting during persistence", async () => {
   finish();
   await vi.advanceTimersByTimeAsync(3000);
   expect(publish).toHaveBeenCalledTimes(1);
+});
+
+it("batches presence changes into one broadcast per interval, latest state per user", async () => {
+  const emit = vi.fn();
+  const publish = batchPresence(emit, 1000);
+  publish({ userId: "a", online: true, ts: 1 });
+  publish({ userId: "b", online: true, ts: 2 });
+  publish({ userId: "a", online: false, ts: 3 });
+  expect(emit).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(emit).toHaveBeenCalledTimes(1);
+  expect(emit).toHaveBeenCalledWith([{ userId: "a", online: false, ts: 3 }, { userId: "b", online: true, ts: 2 }]);
+  publish({ userId: "c", online: true, ts: 4 });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(emit).toHaveBeenLastCalledWith([{ userId: "c", online: true, ts: 4 }]);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(emit).toHaveBeenCalledTimes(2);
 });

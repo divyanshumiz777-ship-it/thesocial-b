@@ -6,9 +6,17 @@ import mongoose from "mongoose";
 // with MONGO_MAX_POOL_SIZE; keep (pool x backend processes) under the
 // database's connection limit (Atlas M0/M2/M5: 500).
 export const DEFAULT_MONGO_MAX_POOL_SIZE = 150;
-export function mongoMaxPoolSize(raw: string | undefined = process.env.MONGO_MAX_POOL_SIZE): number {
+// With BACKEND_WORKERS > 1 each worker process has its own pool, so the
+// default is split between them (same total); MONGO_MAX_POOL_SIZE is per
+// process when set.
+export function mongoMaxPoolSize(
+  raw: string | undefined = process.env.MONGO_MAX_POOL_SIZE,
+  workers: number = process.env.BACKEND_WORKER_INDEX !== undefined ? Number(process.env.BACKEND_WORKERS) || 1 : 1,
+): number {
   const n = Number.parseInt(String(raw ?? ""), 10);
-  if (!Number.isFinite(n)) return DEFAULT_MONGO_MAX_POOL_SIZE;
+  if (!Number.isFinite(n)) {
+    return workers > 1 ? Math.max(10, Math.ceil(DEFAULT_MONGO_MAX_POOL_SIZE / workers)) : DEFAULT_MONGO_MAX_POOL_SIZE;
+  }
   return Math.min(500, Math.max(10, n));
 }
 export const MONGO_POOL_CONFIG = { maxPoolSize: mongoMaxPoolSize(), minPoolSize: 5 };

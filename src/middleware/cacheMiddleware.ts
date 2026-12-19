@@ -2,6 +2,7 @@ import { Context, Next } from "hono";
 import { verify } from "hono/jwt";
 import { cache } from "../lib/redis.ts";
 import { isCacheSkippedUrl } from "../lib/cachePolicy.ts";
+import { responseCacheKey } from "../lib/cacheKeys.ts";
 
 const CACHE_TTL = {
   SERVER: 300,
@@ -13,6 +14,8 @@ const CACHE_TTL = {
 };
 
 function getCacheTTL(url: string): number {
+  // Depends on time away and on new activity; deleted when the prompt is seen.
+  if (url.includes("/digest/catch-me-up/eligibility")) return 30;
   if (url.includes("/server/get-server")) return CACHE_TTL.SERVER;
   if (url.includes("/channel/")) return CACHE_TTL.CHANNEL;
   if (url.includes("/messages") || url.includes("/get-dm"))
@@ -65,7 +68,7 @@ async function resolveViewerId(c: Context): Promise<string> {
 
 function generateCacheKey(c: Context, viewerId: string): string {
   const parsedUrl = new URL(c.req.url);
-  return `cache:${viewerId}:${parsedUrl.pathname}${parsedUrl.search}`;
+  return responseCacheKey(viewerId, `${parsedUrl.pathname}${parsedUrl.search}`);
 }
 
 const cacheMiddleware = async (c: Context, next: Next) => {

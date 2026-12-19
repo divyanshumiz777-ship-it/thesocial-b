@@ -273,5 +273,35 @@ MessageSchema.index({ pinned: 1, channel: 1 });
 // busiest read path in the app; this index lets it seek directly.
 MessageSchema.index({ channel: 1, createdAt: -1 });
 
+// A change to a channel message evicts that channel's cached newest page
+// (lib/channelPageCache.ts). New messages and read receipts don't: readers
+// merge new messages in, and receipts are only shown to their sender.
+// Writes whose filter doesn't name the channel (receipts by _id) can't tell
+// which page to evict and leave it to expire. The module is loaded on first
+// use because importing it opens a Redis connection, which scripts that only
+// need this model (migrations) must not do.
+function dropOpeningPages(channel: unknown) {
+  if (!(typeof channel === "string" || channel instanceof Types.ObjectId)) return;
+  void import("../lib/channelPageCache.ts")
+    .then((m) => m.dropOpeningPages(String(channel)))
+    .catch(() => {});
+}
+// updatedAt is stamped on every save (timestamps: true), so it says nothing.
+const leavesPageAsIs = (path: string) =>
+  path === "updatedAt" || path === "readBy" || path.startsWith("readBy.");
+MessageSchema.pre("save", function () {
+  this.$locals.dropsOpeningPage = !this.isNew && !!this.channel &&
+    this.modifiedPaths().some((p) => !leavesPageAsIs(p));
+});
+MessageSchema.post("save", function (doc) {
+  if (doc.$locals.dropsOpeningPage) dropOpeningPages(doc.channel);
+});
+MessageSchema.post(["findOneAndUpdate", "findOneAndDelete", "findOneAndReplace"], function (doc: IMessage | null) {
+  if (doc) dropOpeningPages(doc.channel);
+});
+MessageSchema.post(["updateOne", "updateMany", "replaceOne", "deleteOne", "deleteMany"], function () {
+  dropOpeningPages(this.getFilter()?.channel);
+});
+
 const Message = mongoose.model<IMessage>("Message", MessageSchema);
 export default Message;

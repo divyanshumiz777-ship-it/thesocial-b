@@ -9,6 +9,11 @@ vi.mock("../src/models/User.ts", () => ({
 vi.mock("../src/lib/cacheInvalidation.ts", () => ({
   invalidateAfterMessage: vi.fn(),
 }));
+// The Redis page cache has its own tests (channelPageCache.test.ts); here
+// every opening page is read from (mocked) Mongo.
+vi.mock("../src/lib/channelPageCache.ts", () => ({
+  openingPage: (_channel: string, _limit: number, read: () => Promise<unknown[]>) => read(),
+}));
 vi.mock("../src/lib/chatServiceClient.ts", () => ({
   isChatServiceEnabled: () => false,
   forwardDeleteContent: vi.fn(),
